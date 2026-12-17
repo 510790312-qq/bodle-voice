@@ -50,7 +50,7 @@ class MainActivity : Activity() {
 
     private val executor = Executors.newSingleThreadExecutor()
     private var tts: OfflineTts? = null
-    private var referenceAudio: FloatArray? = null
+    private val referenceCache = mutableMapOf<String, FloatArray>()
     private var lastFile: File? = null
     private var player: MediaPlayer? = null
     private var generating = false
@@ -62,6 +62,7 @@ class MainActivity : Activity() {
     private lateinit var playBtn: Button
     private lateinit var saveBtn: Button
     private lateinit var shareBtn: Button
+    private lateinit var voiceGroup: RadioGroup
     private lateinit var qualityGroup: RadioGroup
     private lateinit var speedSpinner: Spinner
 
@@ -112,10 +113,28 @@ class MainActivity : Activity() {
         }
         root.addView(input, LinearLayout.LayoutParams(-1, -2))
 
+        val voiceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        voiceRow.addView(TextView(this).apply {
+            text = "音色 "
+            textSize = 15f
+        })
+        voiceGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        VOICES.forEachIndexed { index, voice ->
+            val btn = RadioButton(this).apply { text = voice.name; id = View.generateViewId() }
+            voiceGroup.addView(btn)
+            if (index == 0) voiceGroup.check(btn.id)
+        }
+        voiceRow.addView(voiceGroup)
+        root.addView(voiceRow)
+
         val optionsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(12), 0, dp(4))
+            setPadding(0, dp(4), 0, dp(4))
         }
         qualityGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
         val fast = RadioButton(this).apply { text = "快速"; id = View.generateViewId() }
@@ -222,14 +241,16 @@ class MainActivity : Activity() {
             maxNumSentences = 1,
         )
         val engine = OfflineTts(assets, config)
-        referenceAudio = readReferenceWav()
         tts = engine
         return engine
     }
 
-    /** Reads assets/model/reference.wav (mono PCM16) into floats in [-1, 1]. */
-    private fun readReferenceWav(): FloatArray {
-        val bytes = assets.open("model/reference.wav").use { it.readBytes() }
+    /** Reads a bundled reference WAV (mono PCM16) into floats in [-1, 1]. */
+    private fun readReferenceWav(path: String): FloatArray =
+        referenceCache.getOrPut(path) { parseWav(path) }
+
+    private fun parseWav(path: String): FloatArray {
+        val bytes = assets.open(path).use { it.readBytes() }
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         var offset = 12 // skip RIFF header
         while (offset + 8 <= bytes.size) {
@@ -247,7 +268,7 @@ class MainActivity : Activity() {
             }
             offset += 8 + size + (size % 2)
         }
-        throw IllegalStateException("reference.wav 格式不对")
+        throw IllegalStateException("参考音频格式不对")
     }
 
     private fun splitText(text: String): List<String> {
@@ -300,7 +321,9 @@ class MainActivity : Activity() {
             val started = System.currentTimeMillis()
             try {
                 val engine = ensureEngine()
-                val ref = referenceAudio!!
+                val voice = VOICES[voiceGroup.indexOfChild(
+                    voiceGroup.findViewById(voiceGroup.checkedRadioButtonId))]
+                val ref = readReferenceWav(voice.assetPath)
                 val all = ArrayList<Float>()
                 var sampleRate = engine.sampleRate()
                 chunks.forEachIndexed { index, chunk ->
@@ -310,7 +333,7 @@ class MainActivity : Activity() {
                         speed = speed,
                         referenceAudio = ref,
                         referenceSampleRate = 24000,
-                        referenceText = REFERENCE_TEXT,
+                        referenceText = voice.referenceText,
                         numSteps = steps,
                     )
                     val audio = engine.generateWithConfig(chunk, gen)
@@ -428,8 +451,18 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        // Transcript of the bundled reference recording (Bodle's own voice).
-        private const val REFERENCE_TEXT =
-            "我现在觉得康师傅最好吃的泡面就是红烧牛肉面，不接受反驳，为什么呢，康师傅没给我打钱"
+        private data class Voice(val name: String, val assetPath: String, val referenceText: String)
+
+        // Bundled voices: Bodle's own recording, and 狗头 (used with permission).
+        private val VOICES = listOf(
+            Voice(
+                "Bodle", "model/reference.wav",
+                "我现在觉得康师傅最好吃的泡面就是红烧牛肉面，不接受反驳，为什么呢，康师傅没给我打钱",
+            ),
+            Voice(
+                "狗头", "model/reference-goutou.wav",
+                "某种层面上来说这份工作其实还蛮减肥的，并且我是回到房间才拉肚子哦，我并没有影响工作哦",
+            ),
+        )
     }
 }
