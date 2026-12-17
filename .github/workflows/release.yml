@@ -1,6 +1,12 @@
 name: Release APK
 on:
   workflow_dispatch:
+    inputs:
+      release_notes:
+        description: Release notes
+        required: false
+        default: 自动检测更新
+        type: string
 permissions:
   contents: write
 jobs:
@@ -19,15 +25,22 @@ jobs:
           curl -sSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
           unzip -q /tmp/gradle.zip -d /tmp
           /tmp/gradle-8.9/bin/gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk BodleVoice-v1.1.apk
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
-          cat > /tmp/release-notes.md <<'EOF'
-          ## Bodle 配音 v1.1
+          VERSION=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
+          TAG="v$VERSION"
+          APK_NAME="BodleVoice-$TAG.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
+          cat > /tmp/release-notes.md <<EOF
+          ## Bodle 配音 $TAG
 
           安卓离线声音克隆配音 App，输入文字即可生成配音。
+
+          ### 本次更新
+          $RELEASE_NOTES
 
           ### 音色
           - Bodle
@@ -35,21 +48,22 @@ jobs:
           - 猛虎虎
 
           ### 功能
-          - 完全离线生成，不上传文案和音频
-          - 快速 / 高质量两种生成模式
-          - 可调语速
+          - 启动时自动检测 GitHub 最新版本，也可手动检查更新
+          - 发现新版后在 App 内下载 APK，并打开系统安装界面
+          - 完全离线生成配音，不上传文案和音频
+          - 快速 / 高质量两种生成模式，可调语速
           - 生成后可播放、保存 WAV、分享
           - 长文案自动按句拆分生成
 
           ### 安装
-          - 下载下方 BodleVoice-v1.1.apk
+          - 下载下方 $APK_NAME
           - 需要 Android 8.0 或更高版本，arm64-v8a 设备
           - 安装时允许「安装未知应用」
-          - APK 约 194 MB
+          - APK 约 195 MB
           EOF
-          if gh release view v1.1 >/dev/null 2>&1; then
-            gh release upload v1.1 BodleVoice-v1.1.apk --clobber
-            gh release edit v1.1 --title "Bodle 配音 v1.1" --notes-file /tmp/release-notes.md --draft=false --prerelease=false
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_NAME" --clobber
+            gh release edit "$TAG" --title "Bodle 配音 $TAG" --notes-file /tmp/release-notes.md --draft=false --prerelease=false
           else
-            gh release create v1.1 BodleVoice-v1.1.apk --target main --title "Bodle 配音 v1.1" --notes-file /tmp/release-notes.md
+            gh release create "$TAG" "$APK_NAME" --target main --title "Bodle 配音 $TAG" --notes-file /tmp/release-notes.md
           fi
