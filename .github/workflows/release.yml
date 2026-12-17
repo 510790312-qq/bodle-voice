@@ -1,0 +1,55 @@
+name: Release APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Fetch model and AAR
+        run: bash scripts/fetch-assets.sh
+      - name: Build debug APK
+        run: |
+          curl -sSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
+          unzip -q /tmp/gradle.zip -d /tmp
+          /tmp/gradle-8.9/bin/gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk BodleVoice-v1.1.apk
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > /tmp/release-notes.md <<'EOF'
+          ## Bodle 配音 v1.1
+
+          安卓离线声音克隆配音 App，输入文字即可生成配音。
+
+          ### 音色
+          - Bodle
+          - 狗头
+          - 猛虎虎
+
+          ### 功能
+          - 完全离线生成，不上传文案和音频
+          - 快速 / 高质量两种生成模式
+          - 可调语速
+          - 生成后可播放、保存 WAV、分享
+          - 长文案自动按句拆分生成
+
+          ### 安装
+          - 下载下方 BodleVoice-v1.1.apk
+          - 需要 Android 8.0 或更高版本，arm64-v8a 设备
+          - 安装时允许「安装未知应用」
+          - APK 约 194 MB
+          EOF
+          if gh release view v1.1 >/dev/null 2>&1; then
+            gh release upload v1.1 BodleVoice-v1.1.apk --clobber
+            gh release edit v1.1 --title "Bodle 配音 v1.1" --notes-file /tmp/release-notes.md --draft=false --prerelease=false
+          else
+            gh release create v1.1 BodleVoice-v1.1.apk --target main --title "Bodle 配音 v1.1" --notes-file /tmp/release-notes.md
+          fi
