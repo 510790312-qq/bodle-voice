@@ -1,13 +1,14 @@
 # Bodle 配音（安卓版）
 
-输入文字，用 Bodle 自己的克隆音色（B 版参考录音）离线生成配音，可播放、保存到下载文件夹、分享。
+输入文字，用内置克隆音色（Bodle、狗头、猛虎虎）离线生成配音，可播放、保存到下载文件夹、分享。
 
 ## 原理
 
 - 模型：ZipVoice-Distill int8 ONNX（中英文零样本克隆）+ Vocos 24kHz 声码器，
   通过 sherpa-onnx 2.0.4 的安卓 AAR 在手机 CPU 上运行，完全离线、不上传任何数据。
-- 参考音色：`app/src/main/assets/model/reference.wav`（Bodle 本人录音截取的 8.45 秒，
-  逐字稿写在 MainActivity 的 REFERENCE_TEXT 里）。
+- 参考音色：Bodle（本人录音截取的 8.45 秒）、狗头、猛虎虎；参考音频位于
+  `app/src/main/assets/model/`，逐字稿写在 MainActivity 的 VOICES 列表里。
+  狗头与猛虎虎均经授权使用。
 - 长文案按句拆分逐句生成再拼接；高质量 = 8 步，快速 = 4 步；可调语速。
 - 保存路径：`下载/Bodle配音/Bodle配音-时间.wav`。
 - 仅 arm64-v8a（绝大多数安卓手机），最低 Android 8.0（API 26）。

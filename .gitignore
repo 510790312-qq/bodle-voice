@@ -9,3 +9,4 @@ app/src/main/assets/model/*.onnx
 app/libs/*.aar
 app/src/main/assets/model/reference.wav
 app/src/main/assets/model/reference-goutou.wav
+app/src/main/assets/model/reference-menghuhu.wav

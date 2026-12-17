@@ -18,7 +18,7 @@ cp /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/encoder.in
 cp /tmp/bodle-voice-dl/vocoder.onnx "$MODEL_DIR/"
 cp /tmp/bodle-voice-dl/sherpa-onnx-2.0.4.aar app/libs/
 # reference.wav is stored base64-encoded in git (binary); decode it if missing
-for ref in reference reference-goutou; do
+for ref in reference reference-goutou reference-menghuhu; do
   if [ ! -f "$MODEL_DIR/$ref.wav" ] && [ -f "$MODEL_DIR/$ref.wav.b64" ]; then
     base64 -d "$MODEL_DIR/$ref.wav.b64" > "$MODEL_DIR/$ref.wav"
   fi

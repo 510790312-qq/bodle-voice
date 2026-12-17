@@ -453,7 +453,8 @@ class MainActivity : Activity() {
     companion object {
         private data class Voice(val name: String, val assetPath: String, val referenceText: String)
 
-        // Bundled voices: Bodle's own recording, and 狗头 (used with permission).
+        // Bundled voices: Bodle's own recording, plus 狗头 and 猛虎虎
+        // (both used with permission).
         private val VOICES = listOf(
             Voice(
                 "Bodle", "model/reference.wav",
@@ -462,6 +463,10 @@ class MainActivity : Activity() {
             Voice(
                 "狗头", "model/reference-goutou.wav",
                 "某种层面上来说这份工作其实还蛮减肥的，并且我是回到房间才拉肚子哦，我并没有影响工作哦",
+            ),
+            Voice(
+                "猛虎虎", "model/reference-menghuhu.wav",
+                "我可以给你二十万，但是呢，我有一个你们难以接受的条件，就是你得给我洗一辈子脚",
             ),
         )
     }
