@@ -13,7 +13,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Fetch model and AAR
-        run: ./scripts/fetch-assets.sh
+        run: bash scripts/fetch-assets.sh
       - name: Build debug APK
         run: |
           curl -sSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
