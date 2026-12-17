@@ -7,6 +7,7 @@ import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.graphics.Typeface
 import android.media.MediaPlayer
 import android.net.Uri
@@ -21,11 +22,14 @@ import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -75,16 +79,59 @@ class MainActivity : Activity() {
     private lateinit var playBtn: Button
     private lateinit var saveBtn: Button
     private lateinit var shareBtn: Button
-    private lateinit var voiceGroup: RadioGroup
-    private lateinit var qualityGroup: RadioGroup
-    private lateinit var speedSpinner: Spinner
-    private lateinit var checkUpdateBtn: Button
+    private lateinit var checkUpdateBtn: TextView
+    private lateinit var bottomNav: LinearLayout
+    private var selectedVoiceIndex = 0
+    private var qualitySteps = 8
+    private var speedIndex = 1
+    private var darkMode = true
+    private var liquidGlass = true
+    private var glassTransparency = 75
+    private var autoCheckUpdate = true
+    private var currentPage = 0
+    private var voiceSegmented: LinearLayout? = null
+    private val pageViews = mutableListOf<View>()
+    private val navItems = mutableListOf<LinearLayout>()
+    private val voiceCards = mutableListOf<LinearLayout>()
+    private var restoredInput: String? = null
+    private var restoredStatus: String? = null
+    private var restoredLastFile: String? = null
+
+    private fun prefs() = getSharedPreferences("bodle_voice", MODE_PRIVATE)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val p = prefs()
+        darkMode = p.getBoolean("dark_mode", true)
+        liquidGlass = p.getBoolean("liquid_glass", true)
+        glassTransparency = p.getInt("glass_transparency", 75)
+        autoCheckUpdate = p.getBoolean("auto_check_update", true)
+        if (savedInstanceState != null) {
+            restoredInput = savedInstanceState.getString("input")
+            restoredStatus = savedInstanceState.getString("status")
+            restoredLastFile = savedInstanceState.getString("last_file")
+            selectedVoiceIndex = savedInstanceState.getInt("voice", 0)
+            qualitySteps = savedInstanceState.getInt("steps", 8)
+            speedIndex = savedInstanceState.getInt("speed", 1)
+            currentPage = savedInstanceState.getInt("page", 2)
+            restoredLastFile?.let { lastFile = File(it) }
+        }
         buildUi()
-        setStatus("输入文字，点「生成配音」就行。第一次生成要先加载模型，稍等一下。")
-        checkForUpdates(manual = false)
+        if (restoredStatus == null) {
+            setStatus("输入文字，点「生成配音」就行。第一次生成要先加载模型，稍等一下。")
+        }
+        if (autoCheckUpdate) checkForUpdates(manual = false)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::input.isInitialized) outState.putString("input", input.text.toString())
+        if (::status.isInitialized) outState.putString("status", status.text.toString())
+        outState.putString("last_file", lastFile?.absolutePath)
+        outState.putInt("voice", selectedVoiceIndex)
+        outState.putInt("steps", qualitySteps)
+        outState.putInt("speed", speedIndex)
+        outState.putInt("page", currentPage)
     }
 
     override fun onResume() {
@@ -104,155 +151,482 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    // ---------------------------------------------------------------- UI
+// ---------------------------------------------------------------- UI
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    private fun buildUi() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(24), dp(20), dp(24))
-            setBackgroundColor(Color.parseColor("#FFF8F1"))
+    private fun bgColor() = if (darkMode) Color.parseColor("#060607") else Color.parseColor("#F2F2F7")
+    private fun cardColor() = if (darkMode) Color.parseColor("#17171A") else Color.WHITE
+    private fun innerColor() = if (darkMode) Color.parseColor("#101013") else Color.parseColor("#F7F7FA")
+    private fun textColor() = if (darkMode) Color.WHITE else Color.parseColor("#111114")
+    private fun subColor() = if (darkMode) Color.parseColor("#9A9AA3") else Color.parseColor("#6E6E78")
+    private fun strokeColor() = if (darkMode) Color.parseColor("#2B2B30") else Color.parseColor("#E3E3EA")
+    private fun accentColor() = Color.parseColor("#5EA8FF")
+
+    private fun rounded(color: Int, radiusDp: Int, stroke: Int? = null): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(color)
+            if (stroke != null) setStroke(dp(1), stroke)
         }
 
-        root.addView(TextView(this).apply {
-            text = "Bodle 配音"
-            textSize = 28f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#BF360C"))
-        })
-        root.addView(TextView(this).apply {
-            text = "用你自己的声音念任意文案 · 离线运行，不上传录音"
-            textSize = 14f
-            setTextColor(Color.parseColor("#6D4C41"))
-            setPadding(0, dp(4), 0, dp(8))
-        })
+    private fun glassDrawable(): GradientDrawable {
+        val opacity = (100 - glassTransparency).coerceIn(12, 92)
+        val baseAlpha = (opacity * 255 / 100).coerceIn(30, 235)
+        val colors = if (darkMode) {
+            if (liquidGlass) intArrayOf(
+                Color.argb((baseAlpha + 55).coerceAtMost(255), 255, 255, 255),
+                Color.argb(baseAlpha, 120, 130, 150),
+                Color.argb((baseAlpha - 25).coerceAtLeast(18), 40, 42, 52),
+            ) else intArrayOf(
+                Color.argb((baseAlpha + 70).coerceAtMost(255), 58, 58, 64),
+                Color.argb((baseAlpha + 45).coerceAtMost(255), 38, 38, 44),
+            )
+        } else {
+            if (liquidGlass) intArrayOf(
+                Color.argb(235, 255, 255, 255),
+                Color.argb((baseAlpha + 110).coerceAtMost(245), 225, 235, 250),
+                Color.argb((baseAlpha + 80).coerceAtMost(230), 205, 218, 238),
+            ) else intArrayOf(
+                Color.argb(242, 255, 255, 255),
+                Color.argb(232, 238, 240, 246),
+            )
+        }
+        return GradientDrawable(GradientDrawable.Orientation.TL_BR, colors).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(36).toFloat()
+            setStroke(dp(1), if (darkMode) Color.argb(105, 255, 255, 255) else Color.argb(160, 255, 255, 255))
+        }
+    }
 
-        val versionRow = LinearLayout(this).apply {
+    private fun label(text: String, size: Float = 16f, bold: Boolean = false, color: Int = textColor()): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = size
+            setTextColor(color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+        }
+
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(cardColor(), 24, strokeColor())
+        setPadding(dp(18), dp(18), dp(18), dp(18))
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+        elevation = dp(2).toFloat()
+    }
+
+    private fun styleSegment(tv: TextView, selected: Boolean) {
+        tv.background = if (selected) {
+            rounded(if (darkMode) Color.parseColor("#4A4A50") else Color.WHITE, 20,
+                if (darkMode) Color.parseColor("#5C5C63") else strokeColor())
+        } else null
+        tv.setTextColor(if (selected) textColor() else subColor())
+        tv.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+    }
+
+    private fun segmented(options: List<String>, selected: Int, onSelect: (Int) -> Unit): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(if (darkMode) Color.parseColor("#232327") else Color.parseColor("#E9E9EF"), 24, strokeColor())
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(14) }
+        }
+        val buttons = mutableListOf<TextView>()
+        fun refresh(sel: Int) { buttons.forEachIndexed { i, tv -> styleSegment(tv, i == sel) } }
+        options.forEachIndexed { index, option ->
+            val tv = TextView(this).apply {
+                text = option
+                textSize = 15f
+                gravity = Gravity.CENTER
+                setPadding(dp(6), dp(11), dp(6), dp(11))
+                setOnClickListener { refresh(index); onSelect(index) }
+            }
+            buttons.add(tv)
+            container.addView(tv, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        refresh(selected)
+        return container
+    }
+
+    private fun refreshSegmented(container: LinearLayout?, selected: Int) {
+        container ?: return
+        for (i in 0 until container.childCount) {
+            (container.getChildAt(i) as? TextView)?.let { styleSegment(it, i == selected) }
+        }
+    }
+
+    private fun divider(): View = View(this).apply {
+        setBackgroundColor(strokeColor())
+        layoutParams = LinearLayout.LayoutParams(-1, dp(1)).apply {
+            topMargin = dp(6); bottomMargin = dp(6); leftMargin = dp(38)
+        }
+    }
+
+    private fun settingRow(
+        icon: String, title: String, subtitle: String? = null,
+        right: String? = null, onClick: (() -> Unit)? = null,
+    ): LinearLayout {
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(12))
+            setPadding(0, dp(13), 0, dp(13))
+            if (onClick != null) setOnClickListener { onClick() }
         }
-        versionRow.addView(TextView(this).apply {
-            text = "版本 ${currentVersionName()} · 自动检测更新"
-            textSize = 13f
-            setTextColor(Color.parseColor("#8D6E63"))
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        checkUpdateBtn = Button(this).apply {
-            text = "检查更新"
-            textSize = 13f
-            setOnClickListener { checkForUpdates(manual = true) }
+        row.addView(label(icon, 18f, color = subColor()).apply { gravity = Gravity.CENTER },
+            LinearLayout.LayoutParams(dp(38), -2))
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        column.addView(label(title, 17f))
+        if (subtitle != null) column.addView(label(subtitle, 13f, color = subColor()).apply {
+            setPadding(0, dp(3), dp(8), 0)
+        })
+        row.addView(column, LinearLayout.LayoutParams(0, -2, 1f))
+        if (right != null) {
+            val rightView = label(right, 15f, color = subColor())
+            row.addView(rightView)
+            if (title == "检查更新") checkUpdateBtn = rightView
         }
-        versionRow.addView(checkUpdateBtn, LinearLayout.LayoutParams(-2, dp(40)))
-        root.addView(versionRow)
+        if (onClick != null) row.addView(label("  ›", 20f, color = subColor()))
+        return row
+    }
 
+    private fun selectVoice(index: Int) {
+        selectedVoiceIndex = index
+        refreshSegmented(voiceSegmented, index)
+        voiceCards.forEachIndexed { i, cardView ->
+            cardView.background = rounded(cardColor(), 24,
+                if (i == index) accentColor() else strokeColor())
+            (cardView.getChildAt(2) as? TextView)?.apply {
+                text = if (i == index) "✓" else ""
+                setTextColor(accentColor())
+            }
+        }
+    }
+
+    private fun showPage(index: Int) {
+        currentPage = index
+        pageViews.forEachIndexed { i, page -> page.visibility = if (i == index) View.VISIBLE else View.GONE }
+        navItems.forEachIndexed { i, item ->
+            val selected = i == index
+            item.background = if (selected) {
+                rounded(if (darkMode) Color.argb(72, 255, 255, 255) else Color.argb(150, 255, 255, 255), 28,
+                    if (darkMode) Color.argb(70, 255, 255, 255) else Color.argb(120, 255, 255, 255))
+            } else null
+            for (c in 0 until item.childCount) {
+                (item.getChildAt(c) as? TextView)?.setTextColor(
+                    if (selected) accentColor() else if (darkMode) Color.parseColor("#D8D8DE") else Color.parseColor("#55555F"))
+            }
+        }
+    }
+
+    private fun applyGlass() {
+        if (::bottomNav.isInitialized) {
+            bottomNav.background = glassDrawable()
+            showPage(currentPage)
+        }
+    }
+
+    private fun buildUi() {
+        window.statusBarColor = bgColor()
+        window.navigationBarColor = bgColor()
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = if (darkMode) 0 else
+            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+
+        val root = FrameLayout(this).apply { setBackgroundColor(bgColor()) }
+        pageViews.clear(); navItems.clear(); voiceCards.clear()
+
+        fun page(): Pair<ScrollView, LinearLayout> {
+            val content = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(18), dp(26), dp(18), dp(118))
+            }
+            val scroll = ScrollView(this).apply {
+                setBackgroundColor(bgColor())
+                isFillViewport = true
+                addView(content, FrameLayout.LayoutParams(-1, -2))
+            }
+            root.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+            pageViews.add(scroll)
+            return scroll to content
+        }
+
+        // ---------------------------------------------------------- 配音页
+        val (_, home) = page()
+        home.addView(label("Bodle 配音", 30f, bold = true))
+        home.addView(label("离线声音克隆 · 输入文字就能生成", 14f, color = subColor()).apply {
+            setPadding(0, dp(5), 0, dp(18))
+        })
+
+        val inputCard = card()
+        inputCard.addView(label("文案", 16f, bold = true))
         input = EditText(this).apply {
             hint = "在这里输入要配音的文字…"
-            setText("大家好，我是 Bodle。这段配音，是用我自己的声音克隆生成的。")
+            setText(restoredInput ?: "大家好，我是 Bodle。这段配音，是用我自己的声音克隆生成的。")
+            setSelection(text.length)
             minLines = 5
             gravity = Gravity.TOP or Gravity.START
             textSize = 17f
-            setBackgroundColor(Color.WHITE)
-            setPadding(dp(14), dp(14), dp(14), dp(14))
+            setTextColor(textColor())
+            setHintTextColor(subColor())
+            background = rounded(innerColor(), 18, strokeColor())
+            setPadding(dp(15), dp(15), dp(15), dp(15))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
         }
-        root.addView(input, LinearLayout.LayoutParams(-1, -2))
+        inputCard.addView(input)
+        home.addView(inputCard)
 
-        val voiceRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(12), 0, 0)
-        }
-        voiceRow.addView(TextView(this).apply {
-            text = "音色 "
-            textSize = 15f
+        val optionCard = card()
+        optionCard.addView(label("音色", 16f, bold = true))
+        voiceSegmented = segmented(VOICES.map { it.name }, selectedVoiceIndex) { selectVoice(it) }
+        optionCard.addView(voiceSegmented)
+        optionCard.addView(label("生成模式", 16f, bold = true))
+        optionCard.addView(segmented(listOf("快速", "高质量"), if (qualitySteps == 4) 0 else 1) {
+            qualitySteps = if (it == 0) 4 else 8
         })
-        voiceGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
-        VOICES.forEachIndexed { index, voice ->
-            val btn = RadioButton(this).apply { text = voice.name; id = View.generateViewId() }
-            voiceGroup.addView(btn)
-            if (index == 0) voiceGroup.check(btn.id)
-        }
-        voiceRow.addView(voiceGroup)
-        root.addView(voiceRow)
-
-        val optionsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(4), 0, dp(4))
-        }
-        qualityGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
-        val fast = RadioButton(this).apply { text = "快速"; id = View.generateViewId() }
-        val good = RadioButton(this).apply { text = "高质量"; id = View.generateViewId() }
-        qualityGroup.addView(fast)
-        qualityGroup.addView(good)
-        qualityGroup.check(good.id)
-        optionsRow.addView(qualityGroup)
-
-        optionsRow.addView(TextView(this).apply {
-            text = "  语速 "
-            textSize = 15f
+        optionCard.addView(label("语速", 16f, bold = true))
+        optionCard.addView(segmented(listOf("0.9x", "1.0x", "1.1x", "1.2x"), speedIndex) {
+            speedIndex = it
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
         })
-        speedSpinner = Spinner(this)
-        speedSpinner.adapter = ArrayAdapter(
-            this, android.R.layout.simple_spinner_dropdown_item,
-            listOf("0.9x", "1.0x", "1.1x", "1.2x")
-        )
-        speedSpinner.setSelection(1)
-        optionsRow.addView(speedSpinner)
-        root.addView(optionsRow)
+        home.addView(optionCard)
 
         generateBtn = Button(this).apply {
             text = "生成配音"
             textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = rounded(accentColor(), 26)
+            stateListAnimator = null
             setOnClickListener { onGenerate() }
         }
-        root.addView(generateBtn, LinearLayout.LayoutParams(-1, dp(56)).apply {
-            topMargin = dp(10)
-        })
+        home.addView(generateBtn, LinearLayout.LayoutParams(-1, dp(58)).apply { bottomMargin = dp(14) })
 
-        progress = ProgressBar(this).apply { visibility = View.GONE }
-        root.addView(progress, LinearLayout.LayoutParams(-2, -2).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            topMargin = dp(12)
+        val resultCard = card()
+        progress = ProgressBar(this).apply {
+            visibility = View.GONE
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(accentColor())
+        }
+        resultCard.addView(progress, LinearLayout.LayoutParams(-2, -2).apply {
+            gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(8)
         })
-
-        status = TextView(this).apply {
+        status = label(restoredStatus ?: "", 15f, color = subColor())
+        resultCard.addView(status)
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) }
+        }
+        fun actionButton(text: String, onClick: () -> Unit): Button = Button(this).apply {
+            this.text = text
             textSize = 15f
-            setTextColor(Color.parseColor("#4E342E"))
-            setPadding(0, dp(12), 0, dp(8))
+            setTextColor(textColor())
+            background = rounded(if (darkMode) Color.parseColor("#26262B") else Color.parseColor("#EFF4FC"), 22, strokeColor())
+            stateListAnimator = null
+            isEnabled = restoredLastFile != null
+            alpha = if (isEnabled) 1f else 0.45f
+            setOnClickListener { onClick() }
         }
-        root.addView(status)
-
-        val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        playBtn = Button(this).apply {
-            text = "▶ 播放"
-            isEnabled = false
-            setOnClickListener { onPlay() }
-        }
-        saveBtn = Button(this).apply {
-            text = "⬇ 保存到下载"
-            isEnabled = false
-            setOnClickListener { onSave(shareAfter = false) }
-        }
-        shareBtn = Button(this).apply {
-            text = "分享"
-            isEnabled = false
-            setOnClickListener { onSave(shareAfter = true) }
-        }
-        actionRow.addView(playBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
-        actionRow.addView(saveBtn, LinearLayout.LayoutParams(0, dp(52), 1.4f))
+        playBtn = actionButton("▶ 播放") { onPlay() }
+        saveBtn = actionButton("⬇ 保存") { onSave(shareAfter = false) }
+        shareBtn = actionButton("分享") { onSave(shareAfter = true) }
+        actionRow.addView(playBtn, LinearLayout.LayoutParams(0, dp(52), 1f).apply { rightMargin = dp(8) })
+        actionRow.addView(saveBtn, LinearLayout.LayoutParams(0, dp(52), 1f).apply { rightMargin = dp(8) })
         actionRow.addView(shareBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
-        root.addView(actionRow)
+        resultCard.addView(actionRow)
+        resultCard.addView(label(
+            "长文案会自动按句拆分生成再拼接。保存的音频是 MP3 格式，在「下载/Bodle配音」文件夹。",
+            13f, color = subColor()).apply { setPadding(0, dp(14), 0, 0) })
+        home.addView(resultCard)
 
-        root.addView(TextView(this).apply {
-            text = "小提示：长文案会自动按句拆开逐句生成再拼接。生成速度取决于手机性能，" +
-                "大约每 10 秒音频需要 10–40 秒。保存的音频在「下载/Bodle配音」文件夹里（WAV 格式）。"
-            textSize = 13f
-            setTextColor(Color.parseColor("#8D6E63"))
-            setPadding(0, dp(18), 0, 0)
+        // ---------------------------------------------------------- 音色页
+        val (_, voicesPage) = page()
+        voicesPage.addView(label("音色", 30f, bold = true))
+        voicesPage.addView(label("选择生成配音时使用的声音", 14f, color = subColor()).apply {
+            setPadding(0, dp(5), 0, dp(18))
+        })
+        val descriptions = listOf("Bodle 本人的声音", "户外摆摊的狗狗煎饼摊主", "二十万洗脚梗的声音")
+        VOICES.forEachIndexed { index, voice ->
+            val voiceCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = rounded(cardColor(), 24, if (index == selectedVoiceIndex) accentColor() else strokeColor())
+                setPadding(dp(18), dp(18), dp(18), dp(18))
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+                elevation = dp(2).toFloat()
+                setOnClickListener { selectVoice(index); toast("已切换音色：${voice.name}") }
+            }
+            voiceCard.addView(label(voice.name.take(1), 20f, bold = true, color = Color.WHITE).apply {
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL; setColor(accentColor())
+                }
+            }, LinearLayout.LayoutParams(dp(52), dp(52)))
+            val column = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(15), 0, 0, 0)
+            }
+            column.addView(label(voice.name, 19f, bold = true))
+            column.addView(label(descriptions.getOrElse(index) { "" }, 14f, color = subColor()).apply {
+                setPadding(0, dp(4), 0, 0)
+            })
+            voiceCard.addView(column, LinearLayout.LayoutParams(0, -2, 1f))
+            voiceCard.addView(label(if (index == selectedVoiceIndex) "✓" else "", 24f, bold = true, color = accentColor()))
+            voiceCards.add(voiceCard)
+            voicesPage.addView(voiceCard)
+        }
+        voicesPage.addView(label("所有音色都在手机本地离线生成，不上传文案和音频。",
+            13f, color = subColor()).apply { setPadding(dp(4), dp(4), dp(4), 0) })
+
+        // ---------------------------------------------------------- 设置页
+        val (_, settingsPage) = page()
+        settingsPage.addView(label("设置", 30f, bold = true))
+        settingsPage.addView(label("外观、玻璃质感与更新", 14f, color = subColor()).apply {
+            setPadding(0, dp(5), 0, dp(18))
         })
 
-        setContentView(ScrollView(this).apply { addView(root) })
+        val appearance = card()
+        appearance.addView(label("模式", 17f))
+        appearance.addView(segmented(listOf("浅色模式", "深色模式"), if (darkMode) 1 else 0) { index ->
+            val newDark = index == 1
+            if (newDark != darkMode) {
+                darkMode = newDark
+                prefs().edit().putBoolean("dark_mode", darkMode).apply()
+                recreate()
+            }
+        })
+        val themeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        themeRow.addView(label("主题颜色", 17f), LinearLayout.LayoutParams(0, -2, 1f))
+        themeRow.addView(View(this).apply {
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(accentColor()) }
+        }, LinearLayout.LayoutParams(dp(30), dp(30)).apply { rightMargin = dp(10) })
+        themeRow.addView(label("蔚蓝  ›", 16f, color = subColor()))
+        appearance.addView(themeRow)
+
+        val transparencyTitle = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        transparencyTitle.addView(label("透明度", 17f), LinearLayout.LayoutParams(0, -2, 1f))
+        val transparencyValue = label("$glassTransparency%", 15f, color = subColor())
+        transparencyTitle.addView(transparencyValue)
+        appearance.addView(transparencyTitle)
+        appearance.addView(label("底部导航和玻璃面的通透程度", 13f, color = subColor()).apply {
+            setPadding(0, dp(4), 0, dp(6))
+        })
+        appearance.addView(SeekBar(this).apply {
+            max = 90
+            progress = glassTransparency.coerceIn(0, 90)
+            progressTintList = android.content.res.ColorStateList.valueOf(accentColor())
+            thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                    glassTransparency = value
+                    transparencyValue.text = "$value%"
+                    applyGlass()
+                }
+                override fun onStartTrackingTouch(bar: SeekBar?) {}
+                override fun onStopTrackingTouch(bar: SeekBar?) {
+                    prefs().edit().putInt("glass_transparency", glassTransparency).apply()
+                }
+            })
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+
+        appearance.addView(label("玻璃质感", 17f))
+        appearance.addView(segmented(listOf("液态玻璃", "毛玻璃"), if (liquidGlass) 0 else 1) { index ->
+            liquidGlass = index == 0
+            prefs().edit().putBoolean("liquid_glass", liquidGlass).apply()
+            applyGlass()
+        }.apply { (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0 })
+        settingsPage.addView(appearance)
+
+        val updateCard = card()
+        updateCard.addView(settingRow("⬇", "检查更新", null, currentVersionName()) {
+            checkForUpdates(manual = true)
+        })
+        updateCard.addView(divider())
+        updateCard.addView(settingRow("☰", "版本列表与回退",
+            "查看所有历史版本，更新异常时可下载旧版回退") {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW,
+                    Uri.parse("https://github.com/510790312-qq/bodle-voice/releases")))
+            } catch (e: Exception) { toast("无法打开版本列表：${e.message}") }
+        })
+        updateCard.addView(divider())
+        val autoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(13), 0, dp(13))
+        }
+        autoRow.addView(label("⬇", 18f, color = subColor()).apply { gravity = Gravity.CENTER },
+            LinearLayout.LayoutParams(dp(38), -2))
+        val autoColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        autoColumn.addView(label("自动检测更新", 17f))
+        autoColumn.addView(label("启动时自动检查 GitHub 新版本，关闭后仍可手动检查",
+            13f, color = subColor()).apply { setPadding(0, dp(3), dp(10), 0) })
+        autoRow.addView(autoColumn, LinearLayout.LayoutParams(0, -2, 1f))
+        autoRow.addView(Switch(this).apply {
+            isChecked = autoCheckUpdate
+            setOnCheckedChangeListener { _, checked ->
+                autoCheckUpdate = checked
+                prefs().edit().putBoolean("auto_check_update", checked).apply()
+            }
+        })
+        updateCard.addView(autoRow)
+        updateCard.addView(divider())
+        updateCard.addView(settingRow("⬇", "更新加速镜像",
+            "下载强制校验 SHA-256", "直连 GitHub") {
+            AlertDialog.Builder(this)
+                .setTitle("更新加速镜像")
+                .setMessage("当前使用直连 GitHub 下载更新，并强制校验安装包大小与 SHA-256。")
+                .setPositiveButton("知道了", null).show()
+        })
+        settingsPage.addView(updateCard)
+
+        val aboutCard = card()
+        aboutCard.addView(settingRow("♪", "关于 Bodle 配音",
+            "ZipVoice + sherpa-onnx · 完全离线生成", currentVersionName()) {
+            AlertDialog.Builder(this)
+                .setTitle("Bodle 配音 ${currentVersionName()}")
+                .setMessage("用 Bodle、狗头、猛虎虎三个音色离线生成配音。\n\n模型和参考声音都打包在 App 内，生成时不联网；只有检查和下载更新时才访问 GitHub。")
+                .setPositiveButton("知道了", null).show()
+        })
+        settingsPage.addView(aboutCard)
+
+        // ------------------------------------------------------ 液态玻璃底栏
+        bottomNav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = glassDrawable()
+            setPadding(dp(7), dp(7), dp(7), dp(7))
+            elevation = dp(14).toFloat()
+        }
+        val navData = listOf("⌂" to "配音", "♪" to "音色", "⚙" to "设置")
+        navData.forEachIndexed { index, (icon, title) ->
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(6), dp(4), dp(6))
+                setOnClickListener { showPage(index) }
+            }
+            item.addView(label(icon, 21f).apply { gravity = Gravity.CENTER })
+            item.addView(label(title, 12f).apply { gravity = Gravity.CENTER })
+            navItems.add(item)
+            bottomNav.addView(item, LinearLayout.LayoutParams(0, -1, 1f).apply {
+                if (index > 0) leftMargin = dp(4)
+            })
+        }
+        root.addView(bottomNav, FrameLayout.LayoutParams(-1, dp(72)).apply {
+            gravity = Gravity.BOTTOM
+            leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(18)
+        })
+
+        setContentView(root)
+        showPage(currentPage)
     }
 
     private fun setStatus(msg: String) {
@@ -308,7 +682,7 @@ class MainActivity : Activity() {
                 checkingUpdate = false
                 runOnUiThread {
                     checkUpdateBtn.isEnabled = true
-                    checkUpdateBtn.text = "检查更新"
+                    checkUpdateBtn.text = currentVersionName()
                 }
             }
         }
@@ -673,9 +1047,8 @@ class MainActivity : Activity() {
             return
         }
         val chunks = splitText(text)
-        val steps = if (qualityGroup.checkedRadioButtonId ==
-            (qualityGroup.getChildAt(0) as RadioButton).id) 4 else 8
-        val speed = listOf(0.9f, 1.0f, 1.1f, 1.2f)[speedSpinner.selectedItemPosition]
+        val steps = qualitySteps
+        val speed = listOf(0.9f, 1.0f, 1.1f, 1.2f)[speedIndex]
 
         generating = true
         generateBtn.isEnabled = false
@@ -687,8 +1060,7 @@ class MainActivity : Activity() {
             val started = System.currentTimeMillis()
             try {
                 val engine = ensureEngine()
-                val voice = VOICES[voiceGroup.indexOfChild(
-                    voiceGroup.findViewById(voiceGroup.checkedRadioButtonId))]
+                val voice = VOICES[selectedVoiceIndex]
                 val ref = readReferenceWav(voice.assetPath)
                 val all = ArrayList<Float>()
                 var sampleRate = engine.sampleRate()
@@ -710,15 +1082,16 @@ class MainActivity : Activity() {
                     for (s in audio.samples) all.add(s)
                 }
                 val samples = FloatArray(all.size) { all[it] }
-                val outFile = File(cacheDir, "last.wav")
-                GeneratedAudio(samples, sampleRate).save(outFile.absolutePath)
+                setStatus("配音生成好了，正在转成 MP3…")
+                val outFile = File(cacheDir, "last.mp3")
+                Mp3Encoder.encode(samples, sampleRate, outFile)
                 lastFile = outFile
                 val seconds = samples.size.toFloat() / sampleRate
                 val took = (System.currentTimeMillis() - started) / 1000
                 runOnUiThread {
-                    playBtn.isEnabled = true
-                    saveBtn.isEnabled = true
-                    shareBtn.isEnabled = true
+                    playBtn.isEnabled = true; playBtn.alpha = 1f
+                    saveBtn.isEnabled = true; saveBtn.alpha = 1f
+                    shareBtn.isEnabled = true; shareBtn.alpha = 1f
                     setStatus("生成好了：%.1f 秒音频，用了 %d 秒。点播放试听，或保存到下载文件夹。".format(seconds, took))
                 }
             } catch (e: Exception) {
@@ -772,12 +1145,12 @@ class MainActivity : Activity() {
         executor.execute {
             try {
                 val name = "Bodle配音-" +
-                    SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".wav"
+                    SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".mp3"
                 val uri = saveToDownloads(file, name)
                 setStatus("已保存到「下载/Bodle配音/$name」")
                 if (shareAfter && uri != null) {
                     val intent = Intent(Intent.ACTION_SEND).apply {
-                        type = "audio/x-wav"
+                        type = "audio/mpeg"
                         putExtra(Intent.EXTRA_STREAM, uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
@@ -795,7 +1168,7 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 29) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
-                put(MediaStore.Downloads.MIME_TYPE, "audio/x-wav")
+                put(MediaStore.Downloads.MIME_TYPE, "audio/mpeg")
                 put(MediaStore.Downloads.RELATIVE_PATH, "Download/Bodle配音")
             }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)

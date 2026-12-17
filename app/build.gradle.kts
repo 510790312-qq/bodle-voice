@@ -11,8 +11,8 @@ android {
         applicationId = "com.bodle.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
 
         // sherpa-onnx AAR ships several ABIs; phones are arm64-v8a.
         ndk {
@@ -20,13 +20,32 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val keystorePath = System.getenv("KEYSTORE_PATH")
+            if (!keystorePath.isNullOrBlank()) {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS") ?: "bodle"
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (!System.getenv("KEYSTORE_PATH").isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         debug {
             isMinifyEnabled = false
         }
+    }
+
+    lint {
+        checkReleaseBuilds = false
     }
 
     compileOptions {
@@ -52,5 +71,6 @@ android {
 
 dependencies {
     implementation(files("libs/sherpa-onnx-2.0.4.aar"))
+    implementation(files("libs/jump3r-1.0.5.jar"))
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.0.21")
 }

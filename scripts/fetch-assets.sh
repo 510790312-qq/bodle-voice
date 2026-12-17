@@ -9,6 +9,7 @@ curl -L --fail -o model.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/d
 tar xf model.tar.bz2
 curl -L --fail -o vocoder.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos_24khz.onnx
 curl -L --fail -o sherpa-onnx-2.0.4.aar https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar
+curl -L --fail -o jump3r-1.0.5.jar https://repo1.maven.org/maven2/de/sciss/jump3r/1.0.5/jump3r-1.0.5.jar
 cd - > /dev/null
 cp /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/encoder.int8.onnx \
    /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/decoder.int8.onnx \
@@ -17,6 +18,7 @@ cp /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/encoder.in
    "$MODEL_DIR/"
 cp /tmp/bodle-voice-dl/vocoder.onnx "$MODEL_DIR/"
 cp /tmp/bodle-voice-dl/sherpa-onnx-2.0.4.aar app/libs/
+cp /tmp/bodle-voice-dl/jump3r-1.0.5.jar app/libs/
 # reference.wav is stored base64-encoded in git (binary); decode it if missing
 for ref in reference reference-goutou reference-menghuhu; do
   if [ ! -f "$MODEL_DIR/$ref.wav" ] && [ -f "$MODEL_DIR/$ref.wav.b64" ]; then
