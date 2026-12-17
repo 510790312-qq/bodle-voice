@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Download the ZipVoice model, vocoder and sherpa-onnx AAR (not in git).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+MODEL_DIR=app/src/main/assets/model
+mkdir -p "$MODEL_DIR" app/libs /tmp/bodle-voice-dl
+cd /tmp/bodle-voice-dl
+curl -L --fail -o model.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia.tar.bz2
+tar xf model.tar.bz2
+curl -L --fail -o vocoder.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos_24khz.onnx
+curl -L --fail -o sherpa-onnx-2.0.4.aar https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar
+cd - > /dev/null
+cp /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/encoder.int8.onnx \
+   /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/decoder.int8.onnx \
+   /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/tokens.txt \
+   /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/lexicon.txt \
+   "$MODEL_DIR/"
+cp /tmp/bodle-voice-dl/vocoder.onnx "$MODEL_DIR/"
+cp /tmp/bodle-voice-dl/sherpa-onnx-2.0.4.aar app/libs/
+# reference.wav is stored base64-encoded in git (binary); decode it if missing
+if [ ! -f "$MODEL_DIR/reference.wav" ] && [ -f "$MODEL_DIR/reference.wav.b64" ]; then
+  base64 -d "$MODEL_DIR/reference.wav.b64" > "$MODEL_DIR/reference.wav"
+fi
+echo "assets ready"
