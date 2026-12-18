@@ -308,30 +308,30 @@ class MainActivity : Activity() {
         pageViews.forEachIndexed { i, page -> page.visibility = if (i == index) View.VISIBLE else View.GONE }
         navItems.forEachIndexed { i, item ->
             val selected = i == index
-            item.background = if (selected) {
-                GradientDrawable(
-                    GradientDrawable.Orientation.TL_BR,
-                    if (darkMode) intArrayOf(
-                        Color.argb(112, 255, 255, 255),
-                        Color.argb(58, 190, 210, 240),
-                        Color.argb(84, 255, 255, 255),
-                    ) else intArrayOf(
-                        Color.argb(215, 255, 255, 255),
-                        Color.argb(150, 220, 235, 252),
-                        Color.argb(190, 255, 255, 255),
-                    ),
-                ).apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(28).toFloat()
-                    setStroke(dp(1), Color.argb(150, 255, 255, 255))
-                }
-            } else null
+            item.background = null
             for (c in 0 until item.childCount) {
                 (item.getChildAt(c) as? TextView)?.setTextColor(
                     if (selected) accentColor() else if (darkMode) Color.parseColor("#D8D8DE") else Color.parseColor("#55555F"))
             }
         }
-        if (::bottomNav.isInitialized) bottomNav.post { bottomNav.refreshBackdrop(force = true) }
+        if (::bottomNav.isInitialized) {
+            bottomNav.post { bottomNav.refreshBackdrop(force = true) }
+            animatePillTo(index)
+        }
+    }
+
+    private var pillAnimator: android.animation.ValueAnimator? = null
+
+    private fun animatePillTo(index: Int) {
+        if (!::bottomNav.isInitialized) return
+        val target = (index + 0.5f) / 3f
+        pillAnimator?.cancel()
+        pillAnimator = android.animation.ValueAnimator.ofFloat(bottomNav.pillFraction(), target).apply {
+            duration = 380
+            interpolator = android.view.animation.OvershootInterpolator(1.4f)
+            addUpdateListener { bottomNav.setPill(it.animatedValue as Float) }
+            start()
+        }
     }
 
     private fun applyGlass() {
@@ -594,15 +594,22 @@ class MainActivity : Activity() {
         })
         settingsPage.addView(updateCard)
 
-        val aboutCard = card()
-        aboutCard.addView(settingRow("♪", "关于 Bodle 配音",
-            "ZipVoice + sherpa-onnx · 完全离线生成", currentVersionName()) {
-            AlertDialog.Builder(this)
-                .setTitle("Bodle 配音 ${currentVersionName()}")
-                .setMessage("用 Bodle、狗头、猛虎虎三个音色离线生成配音。\n\n模型和参考声音都打包在 App 内，生成时不联网；只有检查和下载更新时才访问 GitHub。")
-                .setPositiveButton("知道了", null).show()
+        // About: plain text only, not clickable, no card background or border.
+        val aboutRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(6), dp(18), dp(6))
+            isClickable = false
+            isFocusable = false
+        }
+        val aboutColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        aboutColumn.addView(label("关于 Bodle 配音", 15f, color = subColor()))
+        aboutColumn.addView(label("ZipVoice + sherpa-onnx · 完全离线生成", 12f, color = subColor()).apply {
+            setPadding(0, dp(3), 0, 0)
         })
-        settingsPage.addView(aboutCard)
+        aboutRow.addView(aboutColumn, LinearLayout.LayoutParams(0, -2, 1f))
+        aboutRow.addView(label(currentVersionName(), 14f, color = subColor()))
+        settingsPage.addView(aboutRow)
 
         // ------------------------------------------------------ 液态玻璃底栏
         bottomNav = LiquidGlassLayout(this).apply {
@@ -610,7 +617,11 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             updateStyle(darkMode, liquidGlass, glassTransparency)
             setPadding(dp(7), dp(7), dp(7), dp(7))
-            elevation = dp(18).toFloat()
+            elevation = dp(26).toFloat()
+            if (Build.VERSION.SDK_INT >= 28) {
+                outlineAmbientShadowColor = Color.argb(140, 0, 0, 0)
+                outlineSpotShadowColor = Color.argb(190, 0, 0, 0)
+            }
         }
         val navData = listOf("⌂" to "配音", "♪" to "音色", "⚙" to "设置")
         navData.forEachIndexed { index, (icon, title) ->
@@ -629,27 +640,50 @@ class MainActivity : Activity() {
         }
         // Slide a finger across the glass bar to switch tabs (tap still works).
         var navDownX = 0f
+        var navLastX = 0f
         var navSliding = false
         val navTouchListener = View.OnTouchListener { view, event ->
             when (event.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
-                    navDownX = event.rawX; navSliding = false
+                    navDownX = event.rawX; navLastX = event.rawX; navSliding = false
                 }
                 android.view.MotionEvent.ACTION_MOVE -> {
-                    if (kotlin.math.abs(event.rawX - navDownX) > dp(18)) navSliding = true
+                    if (kotlin.math.abs(event.rawX - navDownX) > dp(10)) navSliding = true
                     if (navSliding && bottomNav.width > 0) {
                         val location = IntArray(2)
                         bottomNav.getLocationOnScreen(location)
                         val fraction = ((event.rawX - location[0]) / bottomNav.width).coerceIn(0f, 0.999f)
+                        val stretch = 1f + (kotlin.math.abs(event.rawX - navLastX) / dp(90)).coerceIn(0f, 0.4f)
+                        pillAnimator?.cancel()
+                        bottomNav.setPill(fraction, stretch, pressed = true)
                         val index = (fraction * navItems.size).toInt()
                         if (index != currentPage) {
-                            showPage(index)
+                            currentPage = index
+                            pageViews.forEachIndexed { i, page ->
+                                page.visibility = if (i == index) View.VISIBLE else View.GONE
+                            }
+                            navItems.forEachIndexed { i, item ->
+                                for (c in 0 until item.childCount) {
+                                    (item.getChildAt(c) as? TextView)?.setTextColor(
+                                        if (i == index) accentColor()
+                                        else if (darkMode) Color.parseColor("#D8D8DE")
+                                        else Color.parseColor("#55555F"))
+                                }
+                            }
                             view.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
                         }
                     }
+                    navLastX = event.rawX
                 }
                 android.view.MotionEvent.ACTION_UP,
-                android.view.MotionEvent.ACTION_CANCEL -> navSliding = false
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    if (navSliding) {
+                        bottomNav.setPill(bottomNav.pillFraction(), 1f, pressed = false)
+                        animatePillTo(currentPage)
+                        bottomNav.post { bottomNav.refreshBackdrop(force = true) }
+                    }
+                    navSliding = false
+                }
             }
             false
         }

@@ -27,6 +27,18 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
     private var liquid = true
     private var transparency = 75
     private var backdrop: Bitmap? = null
+    private var pillFraction = 1f / 6f
+    private var pillStretch = 1f
+    private var pillPressed = false
+
+    fun setPill(fraction: Float, stretch: Float = 1f, pressed: Boolean = false) {
+        pillFraction = fraction.coerceIn(0f, 1f)
+        pillStretch = stretch.coerceIn(0.92f, 1.45f)
+        pillPressed = pressed
+        invalidate()
+    }
+
+    fun pillFraction(): Float = pillFraction
     private var lastCaptureMs = 0L
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -59,7 +71,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         if (!force && now - lastCaptureMs < 90) return
         lastCaptureMs = now
         try {
-            val scale = if (liquid) 0.28f else 0.14f
+            val scale = if (liquid) 0.35f else 0.16f
             val bw = (width * scale).toInt().coerceAtLeast(1)
             val bh = (height * scale).toInt().coerceAtLeast(1)
             val bitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
@@ -70,11 +82,67 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
             parentView.draw(canvas)
             visibility = View.VISIBLE
             backdrop?.recycle()
-            backdrop = bitmap
+            backdrop = boxBlur(bitmap, if (liquid) 2 else 8)
             invalidate()
         } catch (_: Exception) {
             visibility = View.VISIBLE
         }
+    }
+
+    /** Two-pass box blur approximating a Gaussian blur of the backdrop. */
+    private fun boxBlur(src: Bitmap, radius: Int): Bitmap {
+        if (radius < 1) return src
+        val w = src.width
+        val h = src.height
+        var pixels = IntArray(w * h)
+        src.getPixels(pixels, 0, w, 0, 0, w, h)
+        repeat(2) {
+            val tmp = IntArray(w * h)
+            // horizontal
+            for (y in 0 until h) {
+                var a = 0; var r = 0; var g = 0; var b = 0
+                for (x in -radius..radius) {
+                    val c = pixels[y * w + x.coerceIn(0, w - 1)]
+                    a += c ushr 24; r += (c shr 16) and 0xFF; g += (c shr 8) and 0xFF; b += c and 0xFF
+                }
+                val count = radius * 2 + 1
+                for (x in 0 until w) {
+                    tmp[y * w + x] = ((a / count) shl 24) or ((r / count) shl 16) or
+                        ((g / count) shl 8) or (b / count)
+                    val outC = pixels[y * w + (x - radius).coerceIn(0, w - 1)]
+                    val inC = pixels[y * w + (x + radius + 1).coerceIn(0, w - 1)]
+                    a += (inC ushr 24) - (outC ushr 24)
+                    r += ((inC shr 16) and 0xFF) - ((outC shr 16) and 0xFF)
+                    g += ((inC shr 8) and 0xFF) - ((outC shr 8) and 0xFF)
+                    b += (inC and 0xFF) - (outC and 0xFF)
+                }
+            }
+            // vertical
+            val out = IntArray(w * h)
+            for (x in 0 until w) {
+                var a = 0; var r = 0; var g = 0; var b = 0
+                for (y in -radius..radius) {
+                    val c = tmp[y.coerceIn(0, h - 1) * w + x]
+                    a += c ushr 24; r += (c shr 16) and 0xFF; g += (c shr 8) and 0xFF; b += c and 0xFF
+                }
+                val count = radius * 2 + 1
+                for (y in 0 until h) {
+                    out[y * w + x] = ((a / count) shl 24) or ((r / count) shl 16) or
+                        ((g / count) shl 8) or (b / count)
+                    val outC = tmp[(y - radius).coerceIn(0, h - 1) * w + x]
+                    val inC = tmp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
+                    a += (inC ushr 24) - (outC ushr 24)
+                    r += ((inC shr 16) and 0xFF) - ((outC shr 16) and 0xFF)
+                    g += ((inC shr 8) and 0xFF) - ((outC shr 8) and 0xFF)
+                    b += (inC and 0xFF) - (outC and 0xFF)
+                }
+            }
+            pixels = out
+        }
+        val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        result.setPixels(pixels, 0, w, 0, 0, w, h)
+        if (result !== src) src.recycle()
+        return result
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -94,7 +162,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         //    outward through a mesh, like light bending at a glass edge.
         backdrop?.let { bmp ->
             val matrix = ColorMatrix()
-            matrix.setSaturation(if (liquid) 1.55f else 1.15f)
+            matrix.setSaturation(if (liquid) 1.7f else 1.15f)
             paint.reset()
             paint.isAntiAlias = true
             paint.isFilterBitmap = true
@@ -141,7 +209,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
 
         // 2) Translucent tint; transparency setting controls how much shows through
         val opacity = (100 - transparency).coerceIn(10, 92)
-        val tintAlpha = ((opacity * 255 / 100) * if (liquid) 0.52f else 1f).toInt().coerceIn(14, 235)
+        val tintAlpha = ((opacity * 255 / 100) * if (liquid) 0.30f else 1f).toInt().coerceIn(10, 235)
         paint.reset()
         paint.isAntiAlias = true
         paint.shader = if (darkMode) {
@@ -188,7 +256,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         paint.shader = LinearGradient(
             0f, 0f, 0f, h * 0.55f,
             intArrayOf(
-                Color.argb(if (liquid) 120 else 70, 255, 255, 255),
+                Color.argb(if (liquid) 165 else 90, 255, 255, 255),
                 Color.TRANSPARENT,
             ),
             null, Shader.TileMode.CLAMP,
@@ -205,17 +273,42 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         canvas.drawRect(0f, h * 0.62f, w, h, paint)
         paint.shader = null
 
+        // 5b) Bottom inner shadow: grounds the capsule and sells the float
+        paint.shader = LinearGradient(
+            0f, h * 0.58f, 0f, h,
+            intArrayOf(Color.TRANSPARENT, Color.argb(if (darkMode) 92 else 54, 0, 0, 0)),
+            null, Shader.TileMode.CLAMP,
+        )
+        canvas.drawRect(0f, h * 0.58f, w, h, paint)
+        paint.shader = null
+
+        // 5c) Inset glow (inset box-shadow: 0 0 20px -5px rgba(255,255,255,.45))
+        paint.reset()
+        paint.isAntiAlias = true
+        paint.style = Paint.Style.STROKE
+        for (i in 0 until 7) {
+            val inset = 2f + i * 2.4f
+            paint.strokeWidth = 2.6f
+            paint.color = Color.argb((52 - i * 7).coerceAtLeast(6), 255, 255, 255)
+            canvas.drawRoundRect(
+                RectF(inset, inset, w - inset, h - inset),
+                (radius - inset).coerceAtLeast(1f), (radius - inset).coerceAtLeast(1f), paint,
+            )
+        }
+        paint.reset()
+        paint.isAntiAlias = true
+
         canvas.restore()
 
         // 6) Refractive rim: bright outer edge + soft inner shadow line
         paint.reset()
         paint.isAntiAlias = true
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 2.2f
+        paint.strokeWidth = 3f
         paint.shader = LinearGradient(
             0f, 0f, w, h,
             intArrayOf(
-                Color.argb(190, 255, 255, 255),
+                Color.argb(225, 255, 255, 255),
                 Color.argb(70, 255, 255, 255),
                 Color.argb(130, 255, 255, 255),
             ),
@@ -230,6 +323,44 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         canvas.drawRoundRect(
             RectF(3.2f, 3.2f, w - 3.2f, h - 3.2f), radius, radius, paint,
         )
+        // Shine layer: inset 2px 2px 1px rgba(255,255,255,.5) top-left
+        // plus inset -1px -1px 1px rgba(255,255,255,.5) bottom-right
+        paint.reset()
+        paint.isAntiAlias = true
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2.4f
+        paint.color = Color.argb(128, 255, 255, 255)
+        canvas.drawArc(RectF(2f, 2f, w - 2f, h - 2f), 100f, 190f, false, paint)
+        paint.color = Color.argb(96, 255, 255, 255)
+        canvas.drawArc(RectF(2f, 2f, w - 2f, h - 2f), -80f, 170f, false, paint)
+        paint.reset()
+        paint.isAntiAlias = true
+
+        // Draggable glass selection pill (drawn behind the labels)
+        val pillW = (w / 3f - 14f) * pillStretch
+        val pillH = h - if (pillPressed) 10f else 14f
+        val cx = (pillFraction * w).coerceIn(pillW / 2f + 4f, w - pillW / 2f - 4f)
+        val pillRect = RectF(cx - pillW / 2f, (h - pillH) / 2f, cx + pillW / 2f, (h + pillH) / 2f)
+        val pillRadius = pillH / 2f
+        paint.shader = LinearGradient(
+            pillRect.left, pillRect.top, pillRect.right, pillRect.bottom,
+            if (darkMode) intArrayOf(
+                Color.argb(if (pillPressed) 150 else 112, 255, 255, 255),
+                Color.argb(58, 190, 210, 240),
+                Color.argb(if (pillPressed) 120 else 84, 255, 255, 255),
+            ) else intArrayOf(
+                Color.argb(225, 255, 255, 255),
+                Color.argb(160, 220, 235, 252),
+                Color.argb(200, 255, 255, 255),
+            ),
+            floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP,
+        )
+        canvas.drawRoundRect(pillRect, pillRadius, pillRadius, paint)
+        paint.shader = null
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2f
+        paint.color = Color.argb(if (pillPressed) 210 else 150, 255, 255, 255)
+        canvas.drawRoundRect(pillRect, pillRadius, pillRadius, paint)
         paint.reset()
         paint.isAntiAlias = true
 
