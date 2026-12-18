@@ -147,9 +147,9 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
     }
 
 
-    // AGSL refraction (API 33+): sample the backdrop with an offset that
-    // grows toward the capsule rim, like light bending through curved
-    // glass. Centre is undistorted; only the edge band refracts.
+    // Refraction lens shader adapted from Kyant0/AndroidLiquidGlass
+    // (Apache-2.0) via miuix example Lens.kt, as used by MicMask:
+    // circleMap profile, refraction only within refractionHeight of rim.
     private val refractionShaderSrc = """
         uniform shader src;
         uniform float2 size;
@@ -157,31 +157,66 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         uniform float strength;
         uniform float2 center;
         uniform float2 halfSize;
-        float sdRoundBox(float2 p, float2 b, float r) {
-            float2 q = abs(p) - b + r;
-            return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+        uniform float dispersion;
+        float sdRoundedRect(float2 coord, float2 halfSize, float radius) {
+            float2 cornerCoord = abs(coord) - (halfSize - float2(radius));
+            float outside = length(max(cornerCoord, float2(0.0))) - radius;
+            float inside = min(max(cornerCoord.x, cornerCoord.y), 0.0);
+            return outside + inside;
+        }
+        float2 gradSdRoundedRect(float2 coord, float2 halfSize, float radius) {
+            float2 cornerCoord = abs(coord) - (halfSize - float2(radius));
+            if (cornerCoord.x >= 0.0 || cornerCoord.y >= 0.0) {
+                return sign(coord) * normalize(max(cornerCoord, float2(0.0)) + float2(0.0001));
+            } else {
+                float gradX = step(cornerCoord.y, cornerCoord.x);
+                return sign(coord) * float2(gradX, 1.0 - gradX);
+            }
+        }
+        float circleMap(float x) {
+            return 1.0 - sqrt(max(0.0, 1.0 - x * x));
         }
         half4 main(float2 coord) {
             float2 p = coord - center;
-            float d = sdRoundBox(p, halfSize, radius);
-            float band = radius * 1.15;
-            float t = clamp(1.0 + d / band, 0.0, 1.0);
-            float disp = strength * t * t * (3.0 - 2.0 * t);
-            float e = 1.5;
-            float dx = sdRoundBox(p + float2(e, 0.0), halfSize, radius)
-                     - sdRoundBox(p - float2(e, 0.0), halfSize, radius);
-            float dy = sdRoundBox(p + float2(0.0, e), halfSize, radius)
-                     - sdRoundBox(p - float2(0.0, e), halfSize, radius);
-            float2 n = normalize(float2(dx, dy) + float2(0.0001));
-            float2 uv = coord - n * disp;
-            return src.eval(uv);
+            float refractionHeight = radius * 0.85;
+            float sd = sdRoundedRect(p, halfSize, radius);
+            if (-sd >= refractionHeight) {
+                return src.eval(coord);
+            }
+            sd = min(sd, 0.0);
+            float d = circleMap(1.0 - -sd / refractionHeight) * -strength;
+            float gradRadius = min(radius * 1.5, min(halfSize.x, halfSize.y));
+            float2 grad = normalize(gradSdRoundedRect(p, halfSize, gradRadius)
+                + normalize(p + float2(0.0001)));
+            float2 refracted = coord + d * grad;
+            if (dispersion <= 0.0) {
+                return src.eval(refracted);
+            }
+            float intensity = dispersion * ((p.x * p.y) / (halfSize.x * halfSize.y));
+            float2 dispersed = d * grad * intensity;
+            half4 color = half4(0.0);
+            half4 red = src.eval(refracted + dispersed);
+            color.r += red.r / 3.5; color.a += red.a / 7.0;
+            half4 orange = src.eval(refracted + dispersed * 0.6667);
+            color.r += orange.r / 3.5; color.g += orange.g / 7.0; color.a += orange.a / 7.0;
+            half4 yellow = src.eval(refracted + dispersed * 0.3333);
+            color.r += yellow.r / 3.5; color.g += yellow.g / 3.5; color.a += yellow.a / 7.0;
+            half4 green = src.eval(refracted);
+            color.g += green.g / 3.5; color.a += green.a / 7.0;
+            half4 cyan = src.eval(refracted - dispersed * 0.3333);
+            color.g += cyan.g / 3.5; color.b += cyan.b / 3.0; color.a += cyan.a / 7.0;
+            half4 blue = src.eval(refracted - dispersed * 0.6667);
+            color.b += blue.b / 3.0; color.a += blue.a / 7.0;
+            half4 purple = src.eval(refracted - dispersed);
+            color.r += purple.r / 7.0; color.b += purple.b / 3.0; color.a += purple.a / 7.0;
+            return color;
         }
     """.trimIndent()
 
     private fun refractionPaint(
         bmp: Bitmap, viewW: Float, viewH: Float,
         centerX: Float, centerY: Float, halfW: Float, halfH: Float,
-        strength: Float,
+        strength: Float, dispersion: Float = 0f,
     ): Paint? {
         if (android.os.Build.VERSION.SDK_INT < 33) return null
         return try {
@@ -197,6 +232,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
             shader.setFloatUniform("strength", strength)
             shader.setFloatUniform("center", centerX, centerY)
             shader.setFloatUniform("halfSize", halfW, halfH)
+            shader.setFloatUniform("dispersion", dispersion)
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 this.shader = shader
                 isFilterBitmap = true
@@ -229,7 +265,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
             paint.isFilterBitmap = true
             paint.colorFilter = ColorMatrixColorFilter(matrix)
             val shaderPaint = if (liquid) refractionPaint(
-                bmp, w, h, w / 2f, h / 2f, w / 2f, h / 2f, h * 0.30f) else null
+                bmp, w, h, w / 2f, h / 2f, w / 2f, h / 2f, h * 0.42f) else null
             if (shaderPaint != null) {
                 shaderPaint.colorFilter = ColorMatrixColorFilter(matrix)
                 canvas.drawRect(rect, shaderPaint)
@@ -514,7 +550,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         canvas.save()
         canvas.clipPath(pillPath)
         val lensPaint = refractionPaint(
-            bmp, w, h, cx, cy, halfW, halfH, halfH * 0.85f)
+            bmp, w, h, cx, cy, halfW, halfH, halfH * 0.55f, dispersion = 0.6f)
         if (lensPaint != null) {
             lensPaint.colorFilter = ColorMatrixColorFilter(satMatrix)
             canvas.drawRect(pillRect, lensPaint)
