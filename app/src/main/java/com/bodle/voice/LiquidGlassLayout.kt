@@ -341,23 +341,44 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
 
     private var childBitmap: Bitmap? = null
 
+    private fun pillRect(): RectF {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val pillW = (w / 3f - 14f) * pillStretch
+        val pillH = h - if (pillPressed) 10f else 14f
+        val cx = (pillFraction * w).coerceIn(pillW / 2f + 4f, w - pillW / 2f - 4f)
+        return RectF(cx - pillW / 2f, (h - pillH) / 2f, cx + pillW / 2f, (h + pillH) / 2f)
+    }
+
     override fun dispatchDraw(canvas: Canvas) {
+        if (width <= 0 || height <= 0) {
+            super.dispatchDraw(canvas)
+            return
+        }
+        // Hide the flat labels under the pill: only the refracted copy drawn
+        // by drawPillLens may show there, otherwise the unmagnified original
+        // ghosts through the lens as a double image.
+        val rect = pillRect()
+        val path = Path().apply {
+            addRoundRect(rect, rect.height() / 2f, rect.height() / 2f, Path.Direction.CW)
+        }
+        canvas.save()
+        canvas.clipOutPath(path)
         super.dispatchDraw(canvas)
+        canvas.restore()
         drawPillLens(canvas)
     }
 
-    // The selection pill is a lens ABOVE the labels: whatever text/icon is
-    // under it gets magnified and bent at the pill edge (light refraction),
+    // The selection pill is a lens ABOVE the labels: centre undistorted,
+    // rim refracts/compresses whatever text/icon passes under its edge,
     // instead of the pill sliding behind flat labels.
     private fun drawPillLens(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0 || h <= 0) return
-        val pillW = (w / 3f - 14f) * pillStretch
-        val pillH = h - if (pillPressed) 10f else 14f
-        val cx = (pillFraction * w).coerceIn(pillW / 2f + 4f, w - pillW / 2f - 4f)
-        val pillRect = RectF(cx - pillW / 2f, (h - pillH) / 2f, cx + pillW / 2f, (h + pillH) / 2f)
-        val pillRadius = pillH / 2f
+        val pillRect = pillRect()
+        val cx = pillRect.centerX()
+        val pillRadius = pillRect.height() / 2f
         val pillPath = Path().apply { addRoundRect(pillRect, pillRadius, pillRadius, Path.Direction.CW) }
 
         // snapshot of the labels/icons only
@@ -379,9 +400,9 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         paint.shader = LinearGradient(
             pillRect.left, pillRect.top, pillRect.right, pillRect.bottom,
             if (darkMode) intArrayOf(
-                Color.argb(if (pillPressed) 96 else 64, 255, 255, 255),
-                Color.argb(34, 190, 210, 240),
-                Color.argb(if (pillPressed) 80 else 48, 255, 255, 255),
+                Color.argb(if (pillPressed) 56 else 34, 255, 255, 255),
+                Color.argb(16, 190, 210, 240),
+                Color.argb(if (pillPressed) 48 else 28, 255, 255, 255),
             ) else intArrayOf(
                 Color.argb(150, 255, 255, 255),
                 Color.argb(90, 220, 235, 252),
@@ -392,31 +413,41 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         canvas.drawRoundRect(pillRect, pillRadius, pillRadius, paint)
         paint.shader = null
 
-        // refracted labels: magnified through the lens centre
-        val satMatrix = ColorMatrix().apply { setSaturation(1.6f) }
+        // True refraction like the reference: the centre is undistorted
+        // (1:1), and content near/outside the rim is compressed into the
+        // edge band, so icons/text bend as the pill passes over them.
+        val satMatrix = ColorMatrix().apply { setSaturation(1.5f) }
         paint.colorFilter = ColorMatrixColorFilter(satMatrix)
+        val meshW = 56
+        val meshH = 18
+        val verts = FloatArray((meshW + 1) * (meshH + 1) * 2)
+        val halfW = pillRect.width() / 2f
+        val halfH = pillRect.height() / 2f
+        val cy = pillRect.centerY()
+        var vi = 0
+        for (gy in 0..meshH) {
+            for (gx in 0..meshW) {
+                val sx = w * gx / meshW
+                val sy = h * gy / meshH
+                val nx = (sx - cx) / halfW
+                val ny = (sy - cy) / halfH
+                // capsule-ish radial coordinate
+                val r = kotlin.math.sqrt(nx * nx + ny * ny)
+                val scale = when {
+                    r <= 0.62f -> 1f
+                    r >= 1.45f -> 0.70f
+                    else -> {
+                        val t = (r - 0.62f) / 0.83f
+                        1f - 0.30f * (t * t * (3f - 2f * t))
+                    }
+                }
+                verts[vi++] = cx + (sx - cx) * scale
+                verts[vi++] = cy + (sy - cy) * scale
+            }
+        }
         canvas.save()
         canvas.clipPath(pillPath)
-        canvas.save()
-        canvas.scale(1.28f, 1.28f, cx, h / 2f)
-        canvas.drawBitmap(bmp, 0f, 0f, paint)
-        canvas.restore()
-        // stronger bend in the edge band
-        val edgePath = Path().apply {
-            addRoundRect(pillRect, pillRadius, pillRadius, Path.Direction.CW)
-            val inner = RectF(
-                pillRect.left + h * 0.16f, pillRect.top + h * 0.16f,
-                pillRect.right - h * 0.16f, pillRect.bottom - h * 0.16f,
-            )
-            addRoundRect(inner, (pillRadius - h * 0.16f).coerceAtLeast(1f),
-                (pillRadius - h * 0.16f).coerceAtLeast(1f), Path.Direction.CCW)
-        }
-        canvas.clipPath(edgePath)
-        canvas.save()
-        canvas.scale(1.55f, 1.55f, cx, h / 2f)
-        paint.alpha = 220
-        canvas.drawBitmap(bmp, 0f, 0f, paint)
-        canvas.restore()
+        canvas.drawBitmapMesh(bmp, meshW, meshH, verts, 0, null, 0, paint)
         canvas.restore()
         paint.reset()
         paint.isAntiAlias = true
