@@ -80,7 +80,7 @@ class MainActivity : Activity() {
     private lateinit var saveBtn: Button
     private lateinit var shareBtn: Button
     private lateinit var checkUpdateBtn: TextView
-    private lateinit var bottomNav: LinearLayout
+    private lateinit var bottomNav: LiquidGlassLayout
     private var selectedVoiceIndex = 0
     private var qualitySteps = 8
     private var speedIndex = 1
@@ -309,19 +309,35 @@ class MainActivity : Activity() {
         navItems.forEachIndexed { i, item ->
             val selected = i == index
             item.background = if (selected) {
-                rounded(if (darkMode) Color.argb(72, 255, 255, 255) else Color.argb(150, 255, 255, 255), 28,
-                    if (darkMode) Color.argb(70, 255, 255, 255) else Color.argb(120, 255, 255, 255))
+                GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    if (darkMode) intArrayOf(
+                        Color.argb(112, 255, 255, 255),
+                        Color.argb(58, 190, 210, 240),
+                        Color.argb(84, 255, 255, 255),
+                    ) else intArrayOf(
+                        Color.argb(215, 255, 255, 255),
+                        Color.argb(150, 220, 235, 252),
+                        Color.argb(190, 255, 255, 255),
+                    ),
+                ).apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(28).toFloat()
+                    setStroke(dp(1), Color.argb(150, 255, 255, 255))
+                }
             } else null
             for (c in 0 until item.childCount) {
                 (item.getChildAt(c) as? TextView)?.setTextColor(
                     if (selected) accentColor() else if (darkMode) Color.parseColor("#D8D8DE") else Color.parseColor("#55555F"))
             }
         }
+        if (::bottomNav.isInitialized) bottomNav.post { bottomNav.refreshBackdrop(force = true) }
     }
 
     private fun applyGlass() {
         if (::bottomNav.isInitialized) {
-            bottomNav.background = glassDrawable()
+            bottomNav.updateStyle(darkMode, liquidGlass, glassTransparency)
+            bottomNav.refreshBackdrop(force = true)
             showPage(currentPage)
         }
     }
@@ -345,6 +361,9 @@ class MainActivity : Activity() {
                 setBackgroundColor(bgColor())
                 isFillViewport = true
                 addView(content, FrameLayout.LayoutParams(-1, -2))
+                setOnScrollChangeListener { _, _, _, _, _ ->
+                    if (::bottomNav.isInitialized) bottomNav.refreshBackdrop()
+                }
             }
             root.addView(scroll, FrameLayout.LayoutParams(-1, -1))
             pageViews.add(scroll)
@@ -445,7 +464,6 @@ class MainActivity : Activity() {
         voicesPage.addView(label("选择生成配音时使用的声音", 14f, color = subColor()).apply {
             setPadding(0, dp(5), 0, dp(18))
         })
-        val descriptions = listOf("Bodle 本人的声音", "户外摆摊的狗狗煎饼摊主", "二十万洗脚梗的声音")
         VOICES.forEachIndexed { index, voice ->
             val voiceCard = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -467,9 +485,6 @@ class MainActivity : Activity() {
                 setPadding(dp(15), 0, 0, 0)
             }
             column.addView(label(voice.name, 19f, bold = true))
-            column.addView(label(descriptions.getOrElse(index) { "" }, 14f, color = subColor()).apply {
-                setPadding(0, dp(4), 0, 0)
-            })
             voiceCard.addView(column, LinearLayout.LayoutParams(0, -2, 1f))
             voiceCard.addView(label(if (index == selectedVoiceIndex) "✓" else "", 24f, bold = true, color = accentColor()))
             voiceCards.add(voiceCard)
@@ -549,14 +564,6 @@ class MainActivity : Activity() {
             checkForUpdates(manual = true)
         })
         updateCard.addView(divider())
-        updateCard.addView(settingRow("☰", "版本列表与回退",
-            "查看所有历史版本，更新异常时可下载旧版回退") {
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW,
-                    Uri.parse("https://github.com/510790312-qq/bodle-voice/releases")))
-            } catch (e: Exception) { toast("无法打开版本列表：${e.message}") }
-        })
-        updateCard.addView(divider())
         val autoRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -598,35 +605,64 @@ class MainActivity : Activity() {
         settingsPage.addView(aboutCard)
 
         // ------------------------------------------------------ 液态玻璃底栏
-        bottomNav = LinearLayout(this).apply {
+        bottomNav = LiquidGlassLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = glassDrawable()
+            updateStyle(darkMode, liquidGlass, glassTransparency)
             setPadding(dp(7), dp(7), dp(7), dp(7))
-            elevation = dp(14).toFloat()
+            elevation = dp(18).toFloat()
         }
         val navData = listOf("⌂" to "配音", "♪" to "音色", "⚙" to "设置")
         navData.forEachIndexed { index, (icon, title) ->
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(dp(4), dp(6), dp(4), dp(6))
+                setPadding(dp(4), dp(3), dp(4), dp(3))
                 setOnClickListener { showPage(index) }
             }
-            item.addView(label(icon, 21f).apply { gravity = Gravity.CENTER })
-            item.addView(label(title, 12f).apply { gravity = Gravity.CENTER })
+            item.addView(label(icon, 18f).apply { gravity = Gravity.CENTER; includeFontPadding = false })
+            item.addView(label(title, 11f).apply { gravity = Gravity.CENTER; includeFontPadding = false; setPadding(0, dp(2), 0, 0) })
             navItems.add(item)
             bottomNav.addView(item, LinearLayout.LayoutParams(0, -1, 1f).apply {
                 if (index > 0) leftMargin = dp(4)
             })
         }
-        root.addView(bottomNav, FrameLayout.LayoutParams(-1, dp(72)).apply {
+        // Slide a finger across the glass bar to switch tabs (tap still works).
+        var navDownX = 0f
+        var navSliding = false
+        val navTouchListener = View.OnTouchListener { view, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    navDownX = event.rawX; navSliding = false
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    if (kotlin.math.abs(event.rawX - navDownX) > dp(18)) navSliding = true
+                    if (navSliding && bottomNav.width > 0) {
+                        val location = IntArray(2)
+                        bottomNav.getLocationOnScreen(location)
+                        val fraction = ((event.rawX - location[0]) / bottomNav.width).coerceIn(0f, 0.999f)
+                        val index = (fraction * navItems.size).toInt()
+                        if (index != currentPage) {
+                            showPage(index)
+                            view.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                        }
+                    }
+                }
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL -> navSliding = false
+            }
+            false
+        }
+        bottomNav.setOnTouchListener(navTouchListener)
+        navItems.forEach { it.setOnTouchListener(navTouchListener) }
+        root.addView(bottomNav, FrameLayout.LayoutParams(-1, dp(64)).apply {
             gravity = Gravity.BOTTOM
             leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(18)
         })
 
         setContentView(root)
         showPage(currentPage)
+        bottomNav.post { bottomNav.refreshBackdrop(force = true) }
     }
 
     private fun setStatus(msg: String) {
