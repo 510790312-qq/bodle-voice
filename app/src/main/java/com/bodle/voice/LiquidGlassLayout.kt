@@ -82,7 +82,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
             parentView.draw(canvas)
             visibility = View.VISIBLE
             backdrop?.recycle()
-            backdrop = boxBlur(bitmap, if (liquid) 2 else 8)
+            backdrop = boxBlur(bitmap, if (liquid) 1 else 8)
             invalidate()
         } catch (_: Exception) {
             visibility = View.VISIBLE
@@ -162,7 +162,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         //    outward through a mesh, like light bending at a glass edge.
         backdrop?.let { bmp ->
             val matrix = ColorMatrix()
-            matrix.setSaturation(if (liquid) 1.7f else 1.15f)
+            matrix.setSaturation(if (liquid) 1.9f else 1.15f)
             paint.reset()
             paint.isAntiAlias = true
             paint.isFilterBitmap = true
@@ -171,8 +171,8 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
                 val meshW = 28
                 val meshH = 10
                 val verts = FloatArray((meshW + 1) * (meshH + 1) * 2)
-                val band = h * 0.42f
-                val bulge = h * 0.16f
+                val band = h * 0.52f
+                val bulge = h * 0.24f
                 var i = 0
                 for (gy in 0..meshH) {
                     for (gx in 0..meshW) {
@@ -209,7 +209,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
 
         // 2) Translucent tint; transparency setting controls how much shows through
         val opacity = (100 - transparency).coerceIn(10, 92)
-        val tintAlpha = ((opacity * 255 / 100) * if (liquid) 0.30f else 1f).toInt().coerceIn(10, 235)
+        val tintAlpha = ((opacity * 255 / 100) * if (liquid) 0.22f else 1f).toInt().coerceIn(8, 235)
         paint.reset()
         paint.isAntiAlias = true
         paint.shader = if (darkMode) {
@@ -239,7 +239,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         paint.alpha = 255
 
         // 3) Diagonal specular sheen, stronger in liquid mode
-        val sheen = if (liquid) 96 else 42
+        val sheen = if (liquid) 128 else 42
         paint.shader = LinearGradient(
             0f, 0f, w * 0.85f, h,
             intArrayOf(

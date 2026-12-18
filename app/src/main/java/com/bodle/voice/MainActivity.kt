@@ -740,7 +740,8 @@ class MainActivity : Activity() {
             try {
                 val latest = fetchLatestRelease()
                 runOnUiThread {
-                    if (latest != null && compareVersions(latest.version, currentVersionName()) > 0) {
+                    if (latest != null && compareVersions(latest.version, currentVersionName()) > 0 &&
+                        (manual || prefs().getString("ignored_version", null) != latest.version)) {
                         showUpdateDialog(latest)
                     } else if (manual) {
                         toast("已经是最新版本 ${currentVersionName()}")
@@ -810,31 +811,136 @@ class MainActivity : Activity() {
         return 0
     }
 
+    private class UpdateSheet(
+        val dialog: android.app.Dialog,
+        val progressBar: ProgressBar,
+        val progressText: TextView,
+        val updateBtn: Button,
+        val laterBtn: Button,
+        val ignoreBtn: TextView,
+    )
+
     private fun showUpdateDialog(update: UpdateInfo) {
         if (isFinishing || isDestroyed) return
-        val sizeText = if (update.sizeBytes > 0) {
-            "\n安装包约 %.0f MB。".format(update.sizeBytes / 1024.0 / 1024.0)
-        } else ""
+        createUpdateSheet(update).dialog.show()
+    }
+
+    private fun createUpdateSheet(update: UpdateInfo): UpdateSheet {
+        val green = Color.parseColor("#B7E733")
+        val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
         val notes = update.notes
             .replace(Regex("(?m)^#{1,6}\\s*"), "")
+            .lines()
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
             .trim()
-            .take(900)
-        AlertDialog.Builder(this)
-            .setTitle("发现新版本 v${update.version}")
-            .setMessage(
-                "当前版本 ${currentVersionName()}，可以更新到 ${update.version}。$sizeText\n\n" +
-                    notes.ifBlank { update.title } +
-                    "\n\n点「立即更新」后会自动下载，下载完成会打开系统安装界面，请再点一次安装确认。"
-            )
-            .setPositiveButton("立即更新") { _, _ -> startUpdateDownload(update) }
-            .setNegativeButton("稍后", null)
-            .show()
+            .take(1200)
+        val sizeText = if (update.sizeBytes > 0) {
+            "安装包 %.1f MB".format(update.sizeBytes / 1024.0 / 1024.0)
+        } else "安装包大小未知"
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(sheetBg, 28, strokeColor())
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+        }
+        // download icon in a green ring
+        content.addView(label("⬇", 24f, bold = true, color = green).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(36, 183, 231, 51))
+                setStroke(dp(2), green)
+            }
+        }, LinearLayout.LayoutParams(dp(58), dp(58)))
+        content.addView(label("发现新版本 ${update.version}", 24f, bold = true).apply {
+            setPadding(0, dp(18), 0, 0)
+        })
+        content.addView(label(
+            "当前 ${currentVersionName()} · $sizeText · 直连 GitHub（SHA-256 校验）",
+            14f, color = subColor()).apply { setPadding(0, dp(8), 0, 0) })
+
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            visibility = View.GONE
+            progressTintList = android.content.res.ColorStateList.valueOf(green)
+            progressBackgroundTintList =
+                android.content.res.ColorStateList.valueOf(Color.parseColor("#333338"))
+            layoutParams = LinearLayout.LayoutParams(-1, dp(6)).apply { topMargin = dp(18) }
+        }
+        content.addView(progressBar)
+        val progressText = label("正在下载 0%", 14f, color = subColor()).apply {
+            visibility = View.GONE
+            setPadding(0, dp(10), 0, 0)
+        }
+        content.addView(progressText)
+
+        content.addView(label("更新内容", 16f, bold = true).apply {
+            setPadding(0, dp(20), 0, dp(10))
+        })
+        val notesScroll = ScrollView(this).apply {
+            addView(label(notes.ifBlank { update.title }, 15f, color = textColor()).apply {
+                setLineSpacing(dp(4).toFloat(), 1f)
+            })
+            layoutParams = LinearLayout.LayoutParams(-1, dp(240))
+        }
+        content.addView(notesScroll)
+
+        lateinit var sheet: UpdateSheet
+        val updateBtn = Button(this).apply {
+            text = "更新"
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#141414"))
+            background = rounded(green, 18)
+            stateListAnimator = null
+            setOnClickListener { startUpdateDownload(update, sheet) }
+        }
+        content.addView(updateBtn, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(18) })
+        val laterBtn = Button(this).apply {
+            text = "稍后"
+            textSize = 16f
+            setTextColor(textColor())
+            background = rounded(
+                if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
+                18, strokeColor())
+            stateListAnimator = null
+            setOnClickListener { sheet.dialog.dismiss() }
+        }
+        content.addView(laterBtn, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(12) })
+        val ignoreBtn = label("忽略此版本", 15f, bold = true, color = green).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(16), 0, dp(4))
+            setOnClickListener {
+                prefs().edit().putString("ignored_version", update.version).apply()
+                sheet.dialog.dismiss()
+                toast("已忽略版本 ${update.version}")
+            }
+        }
+        content.addView(ignoreBtn)
+
+        val dialog = android.app.Dialog(this).apply {
+            setContentView(content)
+            window?.apply {
+                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                setGravity(Gravity.BOTTOM)
+                setLayout(
+                    (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                )
+                attributes = attributes.apply { y = dp(18) }
+                setDimAmount(0.72f)
+            }
+        }
+        sheet = UpdateSheet(dialog, progressBar, progressText, updateBtn, laterBtn, ignoreBtn)
+        return sheet
     }
 
     private fun canInstallPackages(): Boolean =
         Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()
 
-    private fun startUpdateDownload(update: UpdateInfo) {
+    private fun startUpdateDownload(update: UpdateInfo, sheet: UpdateSheet? = null) {
         if (downloadingUpdate) return
         if (!canInstallPackages()) {
             pendingUpdate = update
@@ -864,28 +970,16 @@ class MainActivity : Activity() {
 
         downloadingUpdate = true
         cancelUpdateDownload = false
-        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-        }
-        val progressText = TextView(this).apply {
-            text = "正在连接 GitHub…"
-            textSize = 14f
-            setPadding(0, dp(12), 0, 0)
-        }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(8), dp(24), dp(4))
-            addView(progressBar, LinearLayout.LayoutParams(-1, -2))
-            addView(progressText)
-        }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("正在下载 v${update.version}")
-            .setView(container)
-            .setNegativeButton("取消下载") { _, _ -> cancelUpdateDownload = true }
-            .setCancelable(false)
-            .create()
-        dialog.show()
+        val activeSheet = sheet ?: createUpdateSheet(update).also { it.dialog.show() }
+        activeSheet.dialog.setCancelable(false)
+        activeSheet.progressBar.visibility = View.VISIBLE
+        activeSheet.progressBar.progress = 0
+        activeSheet.progressText.visibility = View.VISIBLE
+        activeSheet.progressText.text = "正在下载 0%"
+        activeSheet.laterBtn.visibility = View.GONE
+        activeSheet.ignoreBtn.visibility = View.GONE
+        activeSheet.updateBtn.isEnabled = false
+        activeSheet.updateBtn.text = "◌ 下载中…"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         updateExecutor.execute {
@@ -894,30 +988,29 @@ class MainActivity : Activity() {
                     runOnUiThread {
                         if (total > 0) {
                             val percent = (downloaded * 100 / total).toInt().coerceIn(0, 100)
-                            progressBar.progress = percent
-                            progressText.text = "已下载 %.1f / %.1f MB（%d%%）".format(
-                                downloaded / 1024.0 / 1024.0,
-                                total / 1024.0 / 1024.0,
-                                percent,
-                            )
+                            activeSheet.progressBar.progress = percent
+                            activeSheet.progressText.text = "正在下载 $percent%"
                         } else {
-                            progressText.text = "已下载 %.1f MB".format(downloaded / 1024.0 / 1024.0)
+                            activeSheet.progressText.text =
+                                "正在下载 %.1f MB".format(downloaded / 1024.0 / 1024.0)
                         }
                     }
                 }
                 runOnUiThread {
-                    dialog.dismiss()
+                    activeSheet.dialog.dismiss()
                     installApk(apk)
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    dialog.dismiss()
+                    activeSheet.dialog.setCancelable(true)
+                    activeSheet.progressBar.visibility = View.GONE
+                    activeSheet.progressText.visibility = View.GONE
+                    activeSheet.laterBtn.visibility = View.VISIBLE
+                    activeSheet.ignoreBtn.visibility = View.VISIBLE
+                    activeSheet.updateBtn.isEnabled = true
+                    activeSheet.updateBtn.text = "更新"
                     if (!cancelUpdateDownload) {
-                        AlertDialog.Builder(this)
-                            .setTitle("更新下载失败")
-                            .setMessage("${e.message ?: "网络不可用"}\n\n可以稍后点「检查更新」重试。")
-                            .setPositiveButton("知道了", null)
-                            .show()
+                        toast("更新下载失败：${e.message ?: "网络不可用"}，可重试")
                     } else {
                         toast("已取消更新下载")
                     }
