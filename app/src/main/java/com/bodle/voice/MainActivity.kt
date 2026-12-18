@@ -536,37 +536,107 @@ class MainActivity : Activity() {
 
         // ---------------------------------------------------------- 解析页
         val (_, parsePage) = page()
-        parsePage.addView(label("解析下载", 30f, bold = true))
+        parsePage.addView(label("去水印", 30f, bold = true))
         parsePage.addView(label("粘贴抖音分享链接，下载无水印视频和语音，还能提取声音克隆", 14f, color = subColor()).apply {
-            setPadding(0, dp(5), 0, dp(18))
+            setPadding(0, dp(5), 0, dp(14))
         })
-        val parseCard = card()
-        val linkInput = EditText(this).apply {
-            hint = "粘贴抖音分享链接或口令…"
-            textSize = 15f
+        // 单视频 / 批量 tabs with accent underline
+        var batchMode = false
+        val tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        lateinit var singleTab: LinearLayout
+        lateinit var batchTab: LinearLayout
+        lateinit var linkInput: EditText
+        fun makeTab(title: String, selected: Boolean, onClick: () -> Unit): LinearLayout {
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(0, dp(8), 0, dp(4))
+                setOnClickListener { onClick() }
+            }
+            col.addView(label(title, 19f, bold = selected,
+                color = if (selected) textColor() else subColor()).apply {
+                gravity = Gravity.CENTER
+            })
+            col.addView(View(this).apply {
+                background = rounded(if (selected) accentColor() else Color.TRANSPARENT, 3)
+            }, LinearLayout.LayoutParams(dp(34), dp(4)).apply { topMargin = dp(8) })
+            return col
+        }
+        fun refreshTabs() {
+            tabRow.removeAllViews()
+            singleTab = makeTab("单视频解析", !batchMode) {
+                batchMode = false; refreshTabs()
+                linkInput.hint = "请输入复制的媒体平台分享链接....."
+            }
+            batchTab = makeTab("批量解析", batchMode) {
+                batchMode = true; refreshTabs()
+                linkInput.hint = "每行粘贴一个分享链接，可一次解析多个....."
+            }
+            tabRow.addView(singleTab, LinearLayout.LayoutParams(0, -2, 1f))
+            tabRow.addView(batchTab, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        refreshTabs()
+        parsePage.addView(tabRow)
+
+        // big input card with clear action
+        val parseInputCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(cardColor(), 24, strokeColor())
+            setPadding(dp(18), dp(16), dp(18), dp(14))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) }
+        }
+        linkInput = EditText(this).apply {
+            hint = "请输入复制的媒体平台分享链接....."
+            textSize = 16f
             setTextColor(textColor())
             setHintTextColor(subColor())
-            background = rounded(innerColor(), 16, strokeColor())
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            minLines = 2
+            background = null
+            minLines = 5
             gravity = Gravity.TOP
         }
-        parseCard.addView(linkInput, LinearLayout.LayoutParams(-1, -2))
+        parseInputCard.addView(linkInput, LinearLayout.LayoutParams(-1, -2))
+        parseInputCard.addView(label("⌫ 清除内容", 16f).apply {
+            setPadding(0, dp(10), 0, 0)
+            setOnClickListener { linkInput.setText("") }
+        })
+        parsePage.addView(parseInputCard)
+
         val parseStatus = label("解析后可以下载无水印视频、语音，或提取声音做克隆音色。", 13f, color = subColor()).apply {
-            setPadding(dp(2), dp(12), dp(2), 0)
+            setPadding(dp(2), dp(14), dp(2), 0)
         }
-        val parseBtn = Button(this).apply {
-            text = "解析"
-            textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            background = rounded(accentColor(), 18)
+        val parseActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) }
+        }
+        parseActionRow.addView(Button(this).apply {
+            text = "粘贴内容"
+            textSize = 18f
+            setTextColor(accentColor())
+            background = rounded(
+                Color.argb(28, Color.red(accentColor()), Color.green(accentColor()),
+                    Color.blue(accentColor())), 24, accentColor())
             stateListAnimator = null
-            setOnClickListener { parseDouyinLink(linkInput.text.toString(), parseStatus) }
-        }
-        parseCard.addView(parseBtn, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(14) })
-        parseCard.addView(parseStatus)
-        parsePage.addView(parseCard)
+            setOnClickListener {
+                val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(this@MainActivity)?.toString()
+                if (clip.isNullOrBlank()) toast("剪贴板是空的")
+                else linkInput.setText(clip)
+            }
+        }, LinearLayout.LayoutParams(0, dp(64), 1f).apply { rightMargin = dp(14) })
+        parseActionRow.addView(Button(this).apply {
+            text = "✦ 开始解析"
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(onAccentColor())
+            background = rounded(accentColor(), 24)
+            stateListAnimator = null
+            setOnClickListener {
+                if (batchMode) parseDouyinBatch(linkInput.text.toString(), parseStatus)
+                else parseDouyinLink(linkInput.text.toString(), parseStatus)
+            }
+        }, LinearLayout.LayoutParams(0, dp(64), 1f))
+        parsePage.addView(parseActionRow)
+        parsePage.addView(parseStatus)
 
         val douyinCard = card()
         val douyinTitle = label("", 17f, bold = true)
@@ -578,11 +648,11 @@ class MainActivity : Activity() {
                 this.text = text
                 textSize = 15f
                 if (primary) typeface = Typeface.DEFAULT_BOLD
-                setTextColor(if (primary) Color.WHITE else textColor())
+                setTextColor(if (primary) onAccentColor() else textColor())
                 background = rounded(
                     if (primary) accentColor()
                     else if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
-                    16, if (primary) null else strokeColor())
+                    24, if (primary) null else strokeColor())
                 stateListAnimator = null
                 setOnClickListener { action() }
                 layoutParams = LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(12) }
@@ -595,6 +665,26 @@ class MainActivity : Activity() {
         parseResultCard = douyinCard
         parseResultTitle = douyinTitle
         parseResultMeta = douyinMeta
+        parseLinkInput = linkInput
+
+        // 历史记录
+        val historyHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(28) }
+        }
+        historyHeader.addView(View(this).apply {
+            background = rounded(accentColor(), 3)
+        }, LinearLayout.LayoutParams(dp(5), dp(22)).apply { rightMargin = dp(10) })
+        historyHeader.addView(label("历史记录", 20f, bold = true))
+        parsePage.addView(historyHeader)
+        val historyBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) }
+        }
+        parsePage.addView(historyBox)
+        parseHistoryBox = historyBox
+        refreshParseHistory()
 
         // ---------------------------------------------------------- 设置页
         val (_, settingsPage) = page()
@@ -1555,6 +1645,8 @@ class MainActivity : Activity() {
     private var parseResultCard: LinearLayout? = null
     private var parseResultTitle: TextView? = null
     private var parseResultMeta: TextView? = null
+    private var parseHistoryBox: LinearLayout? = null
+    private var parseLinkInput: EditText? = null
     private var douyinBusy = false
 
     private fun allVoices(): List<Voice> {
@@ -1572,6 +1664,90 @@ class MainActivity : Activity() {
         return VOICES + custom
     }
 
+
+    private fun saveParseHistory(video: DouyinVideo, link: String) {
+        try {
+            val arr = org.json.JSONArray(prefs().getString("parse_history", "[]"))
+            val kept = org.json.JSONArray()
+            kept.put(org.json.JSONObject().apply {
+                put("title", video.title); put("author", video.author)
+                put("link", link); put("time", System.currentTimeMillis())
+            })
+            for (i in 0 until arr.length()) {
+                if (kept.length() >= 20) break
+                val o = arr.optJSONObject(i) ?: continue
+                if (o.optString("link") != link) kept.put(o)
+            }
+            prefs().edit().putString("parse_history", kept.toString()).apply()
+        } catch (e: Exception) { /* ignore */ }
+        refreshParseHistory()
+    }
+
+    private fun refreshParseHistory() {
+        val box = parseHistoryBox ?: return
+        box.removeAllViews()
+        val arr = try {
+            org.json.JSONArray(prefs().getString("parse_history", "[]"))
+        } catch (e: Exception) { org.json.JSONArray() }
+        if (arr.length() == 0) {
+            box.addView(label("暂无历史解析记录~", 15f, color = subColor()).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(36), 0, dp(36))
+            })
+            return
+        }
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(cardColor(), 24, strokeColor())
+                setPadding(dp(18), dp(14), dp(18), dp(14))
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+                setOnClickListener { parseLinkInput?.setText(o.optString("link")) }
+            }
+            row.addView(label(o.optString("title").ifBlank { "抖音视频" }, 16f, bold = true))
+            val time = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
+                .format(java.util.Date(o.optLong("time")))
+            row.addView(label("${o.optString("author")} · $time", 13f, color = subColor()).apply {
+                setPadding(0, dp(4), 0, 0)
+            })
+            box.addView(row)
+        }
+    }
+
+    private fun parseDouyinBatch(text: String, statusView: TextView) {
+        if (douyinBusy) return
+        val links = Regex("https?://\\S+").findAll(text).map { it.value }.toList()
+        if (links.isEmpty()) { toast("先粘贴抖音分享链接"); return }
+        douyinBusy = true
+        statusView.text = "正在批量解析 ${links.size} 个链接…"
+        Thread {
+            var ok = 0
+            var last: DouyinVideo? = null
+            for ((index, link) in links.withIndex()) {
+                try {
+                    val video = Douyin.parse(link)
+                    last = video; ok++
+                    runOnUiThread {
+                        saveParseHistory(video, link)
+                        statusView.text = "批量解析中 ${index + 1}/${links.size}，成功 $ok 个…"
+                    }
+                } catch (e: Exception) { /* count failures */ }
+            }
+            val result = last
+            runOnUiThread {
+                if (result != null) {
+                    douyinVideo = result
+                    parseResultTitle?.text = result.title
+                    parseResultMeta?.text = "${result.author} · ${(result.durationMs / 1000).toInt()} 秒"
+                    parseResultCard?.visibility = View.VISIBLE
+                }
+                statusView.text = "批量解析完成：成功 $ok/${links.size}，点历史记录可重新打开。"
+            }
+            douyinBusy = false
+        }.start()
+    }
+
     private fun parseDouyinLink(text: String, statusView: TextView) {
         if (douyinBusy) return
         if (text.isBlank()) { toast("先粘贴抖音分享链接"); return }
@@ -1587,6 +1763,7 @@ class MainActivity : Activity() {
                     parseResultMeta?.text = "${video.author} · ${seconds} 秒"
                     parseResultCard?.visibility = View.VISIBLE
                     statusView.text = "解析成功，可以下载了。"
+                    saveParseHistory(video, text)
                 }
             } catch (e: Exception) {
                 runOnUiThread { statusView.text = "解析失败：${e.message ?: "网络不可用"}" }
