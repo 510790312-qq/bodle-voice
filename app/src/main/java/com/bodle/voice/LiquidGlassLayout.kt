@@ -146,6 +146,66 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         return result
     }
 
+
+    // AGSL refraction (API 33+): sample the backdrop with an offset that
+    // grows toward the capsule rim, like light bending through curved
+    // glass. Centre is undistorted; only the edge band refracts.
+    private val refractionShaderSrc = """
+        uniform shader src;
+        uniform float2 size;
+        uniform float radius;
+        uniform float strength;
+        uniform float2 center;
+        uniform float2 halfSize;
+        float sdRoundBox(float2 p, float2 b, float r) {
+            float2 q = abs(p) - b + r;
+            return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+        }
+        half4 main(float2 coord) {
+            float2 p = coord - center;
+            float d = sdRoundBox(p, halfSize, radius);
+            float band = radius * 1.15;
+            float t = clamp(1.0 + d / band, 0.0, 1.0);
+            float disp = strength * t * t * (3.0 - 2.0 * t);
+            float e = 1.5;
+            float dx = sdRoundBox(p + float2(e, 0.0), halfSize, radius)
+                     - sdRoundBox(p - float2(e, 0.0), halfSize, radius);
+            float dy = sdRoundBox(p + float2(0.0, e), halfSize, radius)
+                     - sdRoundBox(p - float2(0.0, e), halfSize, radius);
+            float2 n = normalize(float2(dx, dy) + float2(0.0001));
+            float2 uv = coord - n * disp;
+            return src.eval(uv);
+        }
+    """.trimIndent()
+
+    private fun refractionPaint(
+        bmp: Bitmap, viewW: Float, viewH: Float,
+        centerX: Float, centerY: Float, halfW: Float, halfH: Float,
+        strength: Float,
+    ): Paint? {
+        if (android.os.Build.VERSION.SDK_INT < 33) return null
+        return try {
+            val shader = android.graphics.RuntimeShader(refractionShaderSrc)
+            val bmpShader = android.graphics.BitmapShader(
+                bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            val matrix = android.graphics.Matrix()
+            matrix.setScale(viewW / bmp.width, viewH / bmp.height)
+            bmpShader.setLocalMatrix(matrix)
+            shader.setInputShader("src", bmpShader)
+            shader.setFloatUniform("size", viewW, viewH)
+            shader.setFloatUniform("radius", halfH)
+            shader.setFloatUniform("strength", strength)
+            shader.setFloatUniform("center", centerX, centerY)
+            shader.setFloatUniform("halfSize", halfW, halfH)
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.shader = shader
+                isFilterBitmap = true
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
@@ -168,7 +228,12 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
             paint.isAntiAlias = true
             paint.isFilterBitmap = true
             paint.colorFilter = ColorMatrixColorFilter(matrix)
-            if (liquid) {
+            val shaderPaint = if (liquid) refractionPaint(
+                bmp, w, h, w / 2f, h / 2f, w / 2f, h / 2f, h * 0.30f) else null
+            if (shaderPaint != null) {
+                shaderPaint.colorFilter = ColorMatrixColorFilter(matrix)
+                canvas.drawRect(rect, shaderPaint)
+            } else if (liquid) {
                 val meshW = 28
                 val meshH = 10
                 val verts = FloatArray((meshW + 1) * (meshH + 1) * 2)
@@ -448,7 +513,14 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         }
         canvas.save()
         canvas.clipPath(pillPath)
-        canvas.drawBitmapMesh(bmp, meshW, meshH, verts, 0, null, 0, paint)
+        val lensPaint = refractionPaint(
+            bmp, w, h, cx, cy, halfW, halfH, halfH * 0.85f)
+        if (lensPaint != null) {
+            lensPaint.colorFilter = ColorMatrixColorFilter(satMatrix)
+            canvas.drawRect(pillRect, lensPaint)
+        } else {
+            canvas.drawBitmapMesh(bmp, meshW, meshH, verts, 0, null, 0, paint)
+        }
         canvas.restore()
         paint.reset()
         paint.isAntiAlias = true
