@@ -26,14 +26,4 @@ for ref in reference reference-goutou reference-menghuhu reference-danta referen
   fi
 done
 
-# Offline ASR (Paraformer zh small int8) for reference transcripts
-if [ ! -f "$MODEL_DIR/asr-paraformer.int8.onnx" ]; then
-  curl -L --fail -o "$MODEL_DIR/asr-paraformer.int8.onnx" \
-    "https://huggingface.co/csukuangfj/sherpa-onnx-paraformer-zh-small-2024-03-09/resolve/main/model.int8.onnx"
-fi
-if [ ! -f "$MODEL_DIR/asr-tokens.txt" ]; then
-  curl -L --fail -o "$MODEL_DIR/asr-tokens.txt" \
-    "https://huggingface.co/csukuangfj/sherpa-onnx-paraformer-zh-small-2024-03-09/resolve/main/tokens.txt"
-fi
-
 echo "assets ready"

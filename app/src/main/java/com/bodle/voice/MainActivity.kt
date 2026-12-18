@@ -1661,8 +1661,12 @@ class MainActivity : Activity() {
                 val dir = File(filesDir, "voices").apply { mkdirs() }
                 val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
                 Douyin.extractReferenceWav(cache, wav)
-                runOnUiThread { statusView.text = "正在识别视频里说的话…" }
-                val heard = try { Asr.transcribeWav(assets, wav) } catch (e: Exception) { "" }
+                runOnUiThread { statusView.text = "正在识别视频里说的话（首次需下载识别模型）…" }
+                val heard = try {
+                    Asr.transcribeWav(this, wav) { pct ->
+                        runOnUiThread { statusView.text = "正在下载语音识别模型 $pct%（只下一次）…" }
+                    }
+                } catch (e: Exception) { "" }
                 runOnUiThread {
                     statusView.text = "声音已提取，确认名字和参考文字后添加。"
                     showExtractSheet(video, wav, heard, statusView)
