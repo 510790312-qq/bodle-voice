@@ -162,7 +162,9 @@ class MainActivity : Activity() {
     private fun textColor() = if (darkMode) Color.WHITE else Color.parseColor("#111114")
     private fun subColor() = if (darkMode) Color.parseColor("#9A9AA3") else Color.parseColor("#6E6E78")
     private fun strokeColor() = if (darkMode) Color.parseColor("#2B2B30") else Color.parseColor("#E3E3EA")
-    private fun accentColor() = Color.parseColor("#5EA8FF")
+    private fun accentColor() = prefs().getInt("theme_color", Color.parseColor("#5EA8FF"))
+    private fun onAccentColor() =
+        if (Color.luminance(accentColor()) > 0.55f) Color.parseColor("#141414") else Color.WHITE
 
     private fun rounded(color: Int, radiusDp: Int, stroke: Int? = null): GradientDrawable =
         GradientDrawable().apply {
@@ -599,7 +601,8 @@ class MainActivity : Activity() {
         themeRow.addView(View(this).apply {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(accentColor()) }
         }, LinearLayout.LayoutParams(dp(30), dp(30)).apply { rightMargin = dp(10) })
-        themeRow.addView(label("蔚蓝  ›", 16f, color = subColor()))
+        themeRow.addView(label(themeName(accentColor()) + "  ›", 16f, color = subColor()))
+        themeRow.setOnClickListener { showThemePicker() }
         appearance.addView(themeRow)
 
         val transparencyTitle = LinearLayout(this).apply {
@@ -1597,6 +1600,214 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+
+    // ------------------------------------------------------------ theme
+    private val themePresets = listOf(
+        "荧光绿" to "#C8F542", "青碧" to "#2ED3B7", "蔚蓝" to "#5EA8FF",
+        "紫罗兰" to "#B79CFF", "玫红" to "#FF5C8A", "珊瑚橙" to "#FF8A5C",
+        "琥珀金" to "#FFC24B", "石墨" to "#E8E8EC",
+    )
+
+    private fun themeName(color: Int): String =
+        themePresets.firstOrNull { Color.parseColor(it.second) == color }?.first ?: "自定义"
+
+    private fun applyThemeColor(color: Int) {
+        prefs().edit().putInt("theme_color", color).apply()
+        recreate()
+    }
+
+    private fun showThemePicker() {
+        val current = accentColor()
+        val hsv = FloatArray(3)
+        Color.colorToHSV(current, hsv)
+        var hue = hsv[0]
+        var sat = hsv[1]
+        var value = hsv[2]
+
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(if (darkMode) Color.parseColor("#141416") else Color.WHITE, 28, strokeColor())
+            setPadding(dp(22), dp(14), dp(22), dp(24))
+        }
+        sheet.addView(View(this).apply {
+            background = rounded(Color.parseColor("#3A3A40"), 3)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(5)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+        })
+        lateinit var dialog: android.app.Dialog
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(14), 0, dp(16))
+        }
+        header.addView(label("", 17f), LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(label("主题颜色", 19f, bold = true))
+        header.addView(label("完成", 16f, bold = true, color = accentColor()).apply {
+            gravity = Gravity.END
+            setOnClickListener { dialog.dismiss() }
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        sheet.addView(header)
+
+        val previewDot = View(this).apply {
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(current) }
+        }
+        val previewName = label(themeName(current), 18f, bold = true)
+        val previewRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        previewRow.addView(previewDot, LinearLayout.LayoutParams(dp(52), dp(52)).apply { rightMargin = dp(16) })
+        val previewText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        previewText.addView(previewName)
+        previewText.addView(label("选色立即生效；太暗或太亮的自定义色会自动调整明度，保证文字读得清",
+            13f, color = subColor()).apply { setPadding(0, dp(4), 0, 0) })
+        previewRow.addView(previewText, LinearLayout.LayoutParams(0, -2, 1f))
+        sheet.addView(previewRow)
+
+        sheet.addView(label("预置颜色", 16f, bold = true).apply { setPadding(0, dp(20), 0, dp(12)) })
+        var paletteView: View? = null
+        var hueView: View? = null
+        val hexInput = EditText(this).apply {
+            setText("#%06X".format(current and 0xFFFFFF))
+            textSize = 16f
+            setSingleLine(true)
+            setTextColor(textColor())
+            background = rounded(innerColor(), 16, strokeColor())
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        fun refreshPalette() {
+            val hueColor = Color.HSVToColor(floatArrayOf(hue, 1f, 1f))
+            paletteView?.background = android.graphics.drawable.LayerDrawable(arrayOf(
+                GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(Color.WHITE, hueColor)).apply { cornerRadius = dp(18).toFloat() },
+                GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(Color.TRANSPARENT, Color.BLACK)).apply { cornerRadius = dp(18).toFloat() },
+            ))
+        }
+        fun pick(color: Int, name: String) {
+            (previewDot.background as GradientDrawable).setColor(color)
+            previewName.text = name
+            hexInput.setText("#%06X".format(color and 0xFFFFFF))
+            Color.colorToHSV(color, hsv)
+            hue = hsv[0]; sat = hsv[1]; value = hsv[2]
+            refreshPalette()
+            applyThemeColor(color)
+        }
+        themePresets.chunked(4).forEach { rowPresets ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            rowPresets.forEach { (name, hex) ->
+                val color = Color.parseColor(hex)
+                val cell = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(6), 0, dp(6))
+                    setOnClickListener { pick(color, name) }
+                }
+                cell.addView(label(if (color == current) "✓" else "", 20f, bold = true,
+                    color = if (Color.luminance(color) > 0.55f) Color.BLACK else Color.WHITE).apply {
+                    gravity = Gravity.CENTER
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(color)
+                        if (color == current) setStroke(dp(3), textColor())
+                    }
+                }, LinearLayout.LayoutParams(dp(58), dp(58)))
+                cell.addView(label(name, 13f, color = subColor()).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(7), 0, 0)
+                })
+                row.addView(cell, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+            sheet.addView(row)
+        }
+
+        sheet.addView(label("自定义色值", 16f, bold = true).apply { setPadding(0, dp(18), 0, dp(12)) })
+        val hexRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        hexRow.addView(hexInput, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(12) })
+        hexRow.addView(Button(this).apply {
+            text = "应用"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(accentColor())
+            background = rounded(
+                Color.argb(46, Color.red(current), Color.green(current), Color.blue(current)), 24)
+            stateListAnimator = null
+            setOnClickListener {
+                try {
+                    val parsed = Color.parseColor(hexInput.text.toString().trim())
+                    pick(parsed, themeName(parsed))
+                } catch (e: Exception) {
+                    toast("色值不对，填 #RRGGBB 这种格式")
+                }
+            }
+        }, LinearLayout.LayoutParams(dp(92), dp(52)))
+        sheet.addView(hexRow)
+
+        sheet.addView(label("调色板", 16f, bold = true).apply { setPadding(0, dp(18), 0, dp(12)) })
+        val palette = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(190))
+            setOnTouchListener { view, event ->
+                if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN ||
+                    event.actionMasked == android.view.MotionEvent.ACTION_MOVE) {
+                    sat = (event.x / view.width).coerceIn(0f, 1f)
+                    value = (1f - event.y / view.height).coerceIn(0.25f, 1f)
+                    val color = Color.HSVToColor(floatArrayOf(hue, sat, value))
+                    (previewDot.background as GradientDrawable).setColor(color)
+                    previewName.text = "自定义"
+                    hexInput.setText("#%06X".format(color and 0xFFFFFF))
+                    if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                        // apply on release-ish: tap applies immediately
+                        applyThemeColor(color)
+                    }
+                }
+                true
+            }
+        }
+        paletteView = palette
+        sheet.addView(palette)
+        val hueBar = View(this).apply {
+            background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(
+                Color.RED, Color.YELLOW, Color.GREEN, Color.CYAN,
+                Color.BLUE, Color.MAGENTA, Color.RED,
+            )).apply { cornerRadius = dp(16).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(-1, dp(32)).apply { topMargin = dp(16) }
+            setOnTouchListener { view, event ->
+                if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN ||
+                    event.actionMasked == android.view.MotionEvent.ACTION_MOVE) {
+                    hue = (event.x / view.width).coerceIn(0f, 1f) * 360f
+                    refreshPalette()
+                    val color = Color.HSVToColor(floatArrayOf(hue, sat.coerceAtLeast(0.35f), value.coerceAtLeast(0.55f)))
+                    (previewDot.background as GradientDrawable).setColor(color)
+                    previewName.text = "自定义"
+                    hexInput.setText("#%06X".format(color and 0xFFFFFF))
+                    if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                        applyThemeColor(color)
+                    }
+                }
+                true
+            }
+        }
+        hueView = hueBar
+        sheet.addView(hueBar)
+        refreshPalette()
+
+        val scroll = ScrollView(this).apply { addView(sheet) }
+        dialog = android.app.Dialog(this).apply {
+            setContentView(scroll)
+            window?.apply {
+                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                setGravity(Gravity.BOTTOM)
+                setLayout(-1, (resources.displayMetrics.heightPixels * 0.92f).toInt())
+                setDimAmount(0.65f)
+            }
+        }
+        dialog.show()
     }
 
     companion object {

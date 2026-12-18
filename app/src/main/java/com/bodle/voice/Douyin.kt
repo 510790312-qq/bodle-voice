@@ -46,10 +46,47 @@ object Douyin {
         val urlMatch = Regex("""https?://[^\s，。；、]+""").find(shareText)
             ?: throw IllegalStateException("没有找到链接，请粘贴抖音分享链接")
         val shareUrl = urlMatch.value.trimEnd('/', ' ', '。')
-        val (finalUrl, _) = get(shareUrl)
-        val id = Regex("""(?:video|note)/(\d+)""").find(finalUrl)?.groupValues?.get(1)
-            ?: Regex("""modal_id=(\d+)""").find(finalUrl)?.groupValues?.get(1)
-            ?: Regex("""(?:video|note)/(\d+)""").find(shareUrl)?.groupValues?.get(1)
+        // Follow redirects manually: short links land on
+        // iesdouyin.com/share/video/<id>/, www.douyin.com/video/<id> or
+        // a discover page with modal_id, depending on network/region.
+        var current = shareUrl
+        var finalUrl = shareUrl
+        var body = ""
+        repeat(6) {
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 20000
+                readTimeout = 30000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", UA)
+                setRequestProperty("Referer", "https://www.douyin.com/")
+            }
+            try {
+                val code = conn.responseCode
+                val location = conn.getHeaderField("Location")
+                if (code in 300..399 && !location.isNullOrEmpty()) {
+                    current = URL(URL(current), location).toString()
+                    finalUrl = current
+                } else {
+                    finalUrl = current
+                    body = try {
+                        conn.inputStream.bufferedReader().use { it.readText() }
+                    } catch (e: Exception) { "" }
+                    return@repeat
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }
+        val idPatterns = listOf(
+            Regex("""share/(?:video|note)/(\d+)"""),
+            Regex("""(?:video|note)/(\d+)"""),
+            Regex("""modal_id=(\d+)"""),
+            Regex("""aweme_id["']?\s*[:=]\s*["']?(\d{10,})"""),
+            Regex("""item_id["']?\s*[:=]\s*["']?(\d{10,})"""),
+        )
+        val id = idPatterns.firstNotNullOfOrNull { it.find(finalUrl)?.groupValues?.get(1) }
+            ?: idPatterns.firstNotNullOfOrNull { it.find(body)?.groupValues?.get(1) }
+            ?: idPatterns.firstNotNullOfOrNull { it.find(shareUrl)?.groupValues?.get(1) }
             ?: throw IllegalStateException("没能从链接里找到视频 ID")
         val isNote = finalUrl.contains("/note/")
         val sharePage = if (isNote) {
