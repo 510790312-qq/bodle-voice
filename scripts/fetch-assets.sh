@@ -20,7 +20,7 @@ cp /tmp/bodle-voice-dl/vocoder.onnx "$MODEL_DIR/"
 cp /tmp/bodle-voice-dl/sherpa-onnx-2.0.4.aar app/libs/
 cp /tmp/bodle-voice-dl/jump3r-1.0.5.jar app/libs/
 # reference.wav is stored base64-encoded in git (binary); decode it if missing
-for ref in reference reference-goutou reference-menghuhu; do
+for ref in reference reference-goutou reference-menghuhu reference-danta reference-xiaoqi reference-zuozuo reference-chizi reference-nazi reference-kunle; do
   if [ ! -f "$MODEL_DIR/$ref.wav" ] && [ -f "$MODEL_DIR/$ref.wav.b64" ]; then
     base64 -d "$MODEL_DIR/$ref.wav.b64" > "$MODEL_DIR/$ref.wav"
   fi

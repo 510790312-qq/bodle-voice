@@ -23,6 +23,7 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.RadioButton
@@ -234,26 +235,42 @@ class MainActivity : Activity() {
         }
         val buttons = mutableListOf<TextView>()
         fun refresh(sel: Int) { buttons.forEachIndexed { i, tv -> styleSegment(tv, i == sel) } }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         options.forEachIndexed { index, option ->
             val tv = TextView(this).apply {
                 text = option
                 textSize = 15f
                 gravity = Gravity.CENTER
-                setPadding(dp(6), dp(11), dp(6), dp(11))
+                maxLines = 1
+                setPadding(dp(14), dp(11), dp(14), dp(11))
                 setOnClickListener { refresh(index); onSelect(index) }
             }
             buttons.add(tv)
-            container.addView(tv, LinearLayout.LayoutParams(0, -2, 1f))
+            if (options.size > 4) {
+                row.addView(tv, LinearLayout.LayoutParams(-2, -2))
+            } else {
+                row.addView(tv, LinearLayout.LayoutParams(0, -2, 1f))
+            }
         }
         refresh(selected)
+        if (options.size > 4) {
+            val scroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(row, LinearLayout.LayoutParams(-2, -2))
+            }
+            container.addView(scroll, LinearLayout.LayoutParams(-1, -2))
+        } else {
+            container.addView(row, LinearLayout.LayoutParams(-1, -2))
+        }
+        container.tag = buttons
         return container
     }
 
     private fun refreshSegmented(container: LinearLayout?, selected: Int) {
         container ?: return
-        for (i in 0 until container.childCount) {
-            (container.getChildAt(i) as? TextView)?.let { styleSegment(it, i == selected) }
-        }
+        @Suppress("UNCHECKED_CAST")
+        val buttons = container.tag as? List<TextView> ?: return
+        buttons.forEachIndexed { i, tv -> styleSegment(tv, i == selected) }
     }
 
     private fun divider(): View = View(this).apply {
@@ -1358,8 +1375,8 @@ class MainActivity : Activity() {
 
         private data class Voice(val name: String, val assetPath: String, val referenceText: String)
 
-        // Bundled voices: Bodle's own recording, plus 狗头 and 猛虎虎
-        // (both used with permission).
+        // Bundled voices: Bodle's own recording, plus guest voices
+        // (all used with permission).
         private val VOICES = listOf(
             Voice(
                 "Bodle", "model/reference.wav",
@@ -1372,6 +1389,30 @@ class MainActivity : Activity() {
             Voice(
                 "猛虎虎", "model/reference-menghuhu.wav",
                 "我可以给你二十万，但是呢，我有一个你们难以接受的条件，就是你得给我洗一辈子脚",
+            ),
+            Voice(
+                "蛋挞", "model/reference-danta.wav",
+                "到处都是白白的，真的到冬天了",
+            ),
+            Voice(
+                "小栖", "model/reference-xiaoqi.wav",
+                "这样你们这个浴袍也太大了吧，然后现在准备泡个澡，欣赏一下夜晚的维多利亚港，还是蛮美的",
+            ),
+            Voice(
+                "佐佐", "model/reference-zuozuo.wav",
+                "哥哥，喊我，快喊我，喊我的名字，哥哥",
+            ),
+            Voice(
+                "池子", "model/reference-chizi.wav",
+                "哎我这今天一看还有兄弟不知道迟老师是干什么的，你这急的我都想上门给你介绍了兄弟，要不就是你年轻身强体壮",
+            ),
+            Voice(
+                "拿子", "model/reference-nazi.wav",
+                "兄弟们我大大方方拍，你们就大大方方看，但是希望你们不要白看，记得给娜娜充业绩哦",
+            ),
+            Voice(
+                "困了怎么办", "model/reference-kunle.wav",
+                "男朋友生气了怎么办，低头认错呗",
             ),
         )
     }
