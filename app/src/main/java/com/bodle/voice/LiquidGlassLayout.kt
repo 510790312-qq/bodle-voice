@@ -34,6 +34,11 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
 
     init {
         setWillNotDraw(false)
+        outlineProvider = object : android.view.ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: android.graphics.Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, view.height / 2f)
+            }
+        }
     }
 
     fun updateStyle(dark: Boolean, liquidGlass: Boolean, transparencyPercent: Int) {
@@ -54,7 +59,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         if (!force && now - lastCaptureMs < 90) return
         lastCaptureMs = now
         try {
-            val scale = 0.125f
+            val scale = if (liquid) 0.28f else 0.14f
             val bw = (width * scale).toInt().coerceAtLeast(1)
             val bh = (height * scale).toInt().coerceAtLeast(1)
             val bitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
@@ -84,7 +89,9 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         clipPath.addRoundRect(rect, radius, radius, Path.Direction.CW)
         canvas.clipPath(clipPath)
 
-        // 1) Blurred, saturation-boosted backdrop (the "liquid" refraction base)
+        // 1) Backdrop with edge-only refraction (per the Liquid Glass spec):
+        //    the centre stays clear, only a band near the rim is displaced
+        //    outward through a mesh, like light bending at a glass edge.
         backdrop?.let { bmp ->
             val matrix = ColorMatrix()
             matrix.setSaturation(if (liquid) 1.55f else 1.15f)
@@ -92,13 +99,49 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
             paint.isAntiAlias = true
             paint.isFilterBitmap = true
             paint.colorFilter = ColorMatrixColorFilter(matrix)
-            canvas.drawBitmap(bmp, null, rect, paint)
+            if (liquid) {
+                val meshW = 28
+                val meshH = 10
+                val verts = FloatArray((meshW + 1) * (meshH + 1) * 2)
+                val band = h * 0.42f
+                val bulge = h * 0.16f
+                var i = 0
+                for (gy in 0..meshH) {
+                    for (gx in 0..meshW) {
+                        val x = gx * w / meshW
+                        val y = gy * h / meshH
+                        // distance to nearest edge, 0 at rim -> 1 inside
+                        val dxEdge = minOf(x, w - x)
+                        val dyEdge = minOf(y, h - y)
+                        val d = minOf(dxEdge, dyEdge)
+                        val t = (1f - (d / band).coerceIn(0f, 1f))
+                        val amount = bulge * t * t
+                        // push destination vertices outward near the rim so
+                        // edge pixels stretch and bend; centre is untouched
+                        val dirX = when {
+                            dxEdge > dyEdge -> 0f
+                            x < w / 2f -> -1f
+                            else -> 1f
+                        }
+                        val dirY = when {
+                            dyEdge >= dxEdge -> 0f
+                            y < h / 2f -> -1f
+                            else -> 1f
+                        }
+                        verts[i++] = x + dirX * amount
+                        verts[i++] = y + dirY * amount
+                    }
+                }
+                canvas.drawBitmapMesh(bmp, meshW, meshH, verts, 0, null, 0, paint)
+            } else {
+                canvas.drawBitmap(bmp, null, rect, paint)
+            }
             paint.colorFilter = null
         }
 
         // 2) Translucent tint; transparency setting controls how much shows through
         val opacity = (100 - transparency).coerceIn(10, 92)
-        val tintAlpha = (opacity * 255 / 100).coerceIn(26, 235)
+        val tintAlpha = ((opacity * 255 / 100) * if (liquid) 0.52f else 1f).toInt().coerceIn(14, 235)
         paint.reset()
         paint.isAntiAlias = true
         paint.shader = if (darkMode) {
