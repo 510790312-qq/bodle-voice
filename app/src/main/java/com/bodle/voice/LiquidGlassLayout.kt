@@ -210,7 +210,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
 
         // 2) Translucent tint; transparency setting controls how much shows through
         val opacity = (100 - transparency).coerceIn(10, 92)
-        val tintAlpha = ((opacity * 255 / 100) * if (liquid) 0.22f else 1f).toInt().coerceIn(8, 235)
+        val tintAlpha = ((opacity * 255 / 100) * if (liquid) 0.10f else 1f).toInt().coerceIn(6, 235)
         paint.reset()
         paint.isAntiAlias = true
         paint.shader = if (darkMode) {
@@ -240,7 +240,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         paint.alpha = 255
 
         // 3) Diagonal specular sheen, stronger in liquid mode
-        val sheen = if (liquid) 128 else 42
+        val sheen = if (liquid) 56 else 42
         paint.shader = LinearGradient(
             0f, 0f, w * 0.85f, h,
             intArrayOf(
@@ -257,7 +257,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         paint.shader = LinearGradient(
             0f, 0f, 0f, h * 0.55f,
             intArrayOf(
-                Color.argb(if (liquid) 165 else 90, 255, 255, 255),
+                Color.argb(if (liquid) 90 else 90, 255, 255, 255),
                 Color.TRANSPARENT,
             ),
             null, Shader.TileMode.CLAMP,
@@ -290,7 +290,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         for (i in 0 until 7) {
             val inset = 2f + i * 2.4f
             paint.strokeWidth = 2.6f
-            paint.color = Color.argb((52 - i * 7).coerceAtLeast(6), 255, 255, 255)
+            paint.color = Color.argb((30 - i * 4).coerceAtLeast(4), 255, 255, 255)
             canvas.drawRoundRect(
                 RectF(inset, inset, w - inset, h - inset),
                 (radius - inset).coerceAtLeast(1f), (radius - inset).coerceAtLeast(1f), paint,
@@ -345,8 +345,8 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
     private fun pillRect(): RectF {
         val w = width.toFloat()
         val h = height.toFloat()
-        val pillW = (w / tabCount.coerceAtLeast(1) - 14f) * pillStretch
-        val pillH = h - if (pillPressed) 10f else 14f
+        val pillW = (w / tabCount.coerceAtLeast(1) - 6f) * pillStretch
+        val pillH = h + if (pillPressed) 14f else 8f
         val cx = (pillFraction * w).coerceIn(pillW / 2f + 4f, w - pillW / 2f - 4f)
         return RectF(cx - pillW / 2f, (h - pillH) / 2f, cx + pillW / 2f, (h + pillH) / 2f)
     }
@@ -468,7 +468,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         paint.shader = null
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 2.2f
-        paint.color = Color.argb(if (pillPressed) 230 else 170, 255, 255, 255)
+        paint.color = Color.argb(if (pillPressed) 245 else 215, 255, 255, 255)
         canvas.drawRoundRect(pillRect, pillRadius, pillRadius, paint)
         paint.reset()
         paint.isAntiAlias = true

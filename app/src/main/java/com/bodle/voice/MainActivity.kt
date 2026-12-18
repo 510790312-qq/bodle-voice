@@ -849,13 +849,13 @@ class MainActivity : Activity() {
         val navData = listOf("⌂" to "配音", "♪" to "音色", "⬇" to "解析", "⚙" to "设置")
         navData.forEachIndexed { index, (icon, title) ->
             val item = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
+                orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 setPadding(dp(2), dp(3), dp(2), dp(3))
                 setOnClickListener { showPage(index) }
             }
-            item.addView(label(icon, 17f).apply { gravity = Gravity.CENTER; includeFontPadding = false })
-            item.addView(label(title, 13f).apply { gravity = Gravity.CENTER; includeFontPadding = false; setPadding(dp(4), 0, 0, 0) })
+            item.addView(label(icon, 19f).apply { gravity = Gravity.CENTER; includeFontPadding = false })
+            item.addView(label(title, 11f).apply { gravity = Gravity.CENTER; includeFontPadding = false; setPadding(0, dp(2), 0, 0) })
             navItems.add(item)
             bottomNav.addView(item, LinearLayout.LayoutParams(0, -1, 1f).apply {
                 if (index > 0) leftMargin = dp(4)
@@ -912,9 +912,12 @@ class MainActivity : Activity() {
         }
         bottomNav.setOnTouchListener(navTouchListener)
         navItems.forEach { it.setOnTouchListener(navTouchListener) }
-        root.addView(bottomNav, FrameLayout.LayoutParams(-1, dp(68)).apply {
+        root.clipChildren = false
+        bottomNav.clipChildren = false
+        bottomNav.clipToPadding = false
+        root.addView(bottomNav, FrameLayout.LayoutParams(-1, dp(62)).apply {
             gravity = Gravity.BOTTOM
-            leftMargin = dp(28); rightMargin = dp(28); bottomMargin = dp(20)
+            leftMargin = dp(58); rightMargin = dp(58); bottomMargin = dp(22)
         })
 
         setContentView(root)
