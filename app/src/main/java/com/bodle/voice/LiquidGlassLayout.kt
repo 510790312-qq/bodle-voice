@@ -27,7 +27,8 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
     private var liquid = true
     private var transparency = 75
     private var backdrop: Bitmap? = null
-    private var pillFraction = 1f / 6f
+    private var pillFraction = 1f / 8f
+    var tabCount = 4
     private var pillStretch = 1f
     private var pillPressed = false
 
@@ -344,7 +345,7 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
     private fun pillRect(): RectF {
         val w = width.toFloat()
         val h = height.toFloat()
-        val pillW = (w / 3f - 14f) * pillStretch
+        val pillW = (w / tabCount.coerceAtLeast(1) - 14f) * pillStretch
         val pillH = h - if (pillPressed) 10f else 14f
         val cx = (pillFraction * w).coerceIn(pillW / 2f + 4f, w - pillW / 2f - 4f)
         return RectF(cx - pillW / 2f, (h - pillH) / 2f, cx + pillW / 2f, (h + pillH) / 2f)

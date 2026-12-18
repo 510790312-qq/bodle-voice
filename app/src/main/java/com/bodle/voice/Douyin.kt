@@ -1,0 +1,267 @@
+package com.bodle.voice
+
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+data class DouyinVideo(
+    val id: String,
+    val title: String,
+    val author: String,
+    val durationMs: Long,
+    val playUrl: String, // no-watermark
+    val coverUrl: String?,
+)
+
+object Douyin {
+    private const val UA =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
+    private fun get(url: String, follow: Boolean = true): Pair<String, String> {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 20000
+            readTimeout = 30000
+            instanceFollowRedirects = follow
+            setRequestProperty("User-Agent", UA)
+            setRequestProperty("Referer", "https://www.douyin.com/")
+        }
+        try {
+            val finalUrl = conn.url.toString()
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            return finalUrl to body
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    fun parse(shareText: String): DouyinVideo {
+        val urlMatch = Regex("""https?://[^\s，。；、]+""").find(shareText)
+            ?: throw IllegalStateException("没有找到链接，请粘贴抖音分享链接")
+        val shareUrl = urlMatch.value.trimEnd('/', ' ', '。')
+        val (finalUrl, _) = get(shareUrl)
+        val id = Regex("""(?:video|note)/(\d+)""").find(finalUrl)?.groupValues?.get(1)
+            ?: Regex("""modal_id=(\d+)""").find(finalUrl)?.groupValues?.get(1)
+            ?: Regex("""(?:video|note)/(\d+)""").find(shareUrl)?.groupValues?.get(1)
+            ?: throw IllegalStateException("没能从链接里找到视频 ID")
+        val isNote = finalUrl.contains("/note/")
+        val sharePage = if (isNote) {
+            "https://www.iesdouyin.com/share/note/$id/"
+        } else {
+            "https://www.iesdouyin.com/share/video/$id/"
+        }
+        val (_, html) = get(sharePage)
+        val router = Regex("""window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>""", RegexOption.DOT_MATCHES_ALL)
+            .find(html)?.groupValues?.get(1)
+            ?: throw IllegalStateException("解析失败，抖音页面结构可能变了")
+        val root = JSONObject(router)
+        val loader = root.optJSONObject("loaderData")
+            ?: throw IllegalStateException("解析失败，没有视频数据")
+        var item: JSONObject? = null
+        val keys = loader.keys()
+        while (keys.hasNext() && item == null) {
+            val page = loader.optJSONObject(keys.next()) ?: continue
+            val res = page.optJSONObject("videoInfoRes") ?: continue
+            val list = res.optJSONArray("item_list") ?: continue
+            if (list.length() > 0) item = list.optJSONObject(0)
+        }
+        val video = item ?: throw IllegalStateException("解析失败，视频可能已删除或私密")
+        val videoObj = video.optJSONObject("video")
+            ?: throw IllegalStateException("这个作品没有视频（可能是图集）")
+        val playAddr = videoObj.optJSONObject("play_addr")
+        val rawUrl = playAddr?.optJSONArray("url_list")?.optString(0).orEmpty()
+        if (rawUrl.isEmpty()) throw IllegalStateException("没有拿到播放地址")
+        val playUrl = rawUrl.replace("playwm", "play")
+        val cover = videoObj.optJSONObject("cover")?.optJSONArray("url_list")?.optString(0)
+        return DouyinVideo(
+            id = id,
+            title = video.optString("desc").ifBlank { "抖音视频 $id" },
+            author = video.optJSONObject("author")?.optString("nickname").orEmpty().ifBlank { "抖音作者" },
+            durationMs = videoObj.optLong("duration", 0L),
+            playUrl = playUrl,
+            coverUrl = cover,
+        )
+    }
+
+    fun download(url: String, dest: File, onProgress: (Long, Long) -> Unit) {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 20000
+            readTimeout = 60000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", UA)
+            setRequestProperty("Referer", "https://www.douyin.com/")
+        }
+        try {
+            if (conn.responseCode !in 200..299) {
+                throw IllegalStateException("下载失败，服务器返回 ${conn.responseCode}")
+            }
+            val total = conn.contentLengthLong
+            var done = 0L
+            conn.inputStream.use { input ->
+                FileOutputStream(dest).use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        output.write(buffer, 0, n)
+                        done += n
+                        onProgress(done, total)
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** Copies the audio track of an MP4 into an .m4a file. */
+    fun extractAudioM4a(mp4: File, dest: File) {
+        val extractor = MediaExtractor()
+        extractor.setDataSource(mp4.absolutePath)
+        var track = -1
+        var format: MediaFormat? = null
+        for (i in 0 until extractor.trackCount) {
+            val f = extractor.getTrackFormat(i)
+            if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                track = i
+                format = f
+                break
+            }
+        }
+        if (track < 0 || format == null) {
+            extractor.release()
+            throw IllegalStateException("这个视频没有音轨")
+        }
+        extractor.selectTrack(track)
+        val muxer = MediaMuxer(dest.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val outTrack = muxer.addTrack(format)
+        muxer.start()
+        val buffer = ByteBuffer.allocate(512 * 1024)
+        val info = MediaCodec.BufferInfo()
+        while (true) {
+            val size = extractor.readSampleData(buffer, 0)
+            if (size < 0) break
+            info.offset = 0
+            info.size = size
+            info.presentationTimeUs = extractor.sampleTime
+            info.flags = extractor.sampleFlags
+            muxer.writeSampleData(outTrack, buffer, info)
+            extractor.advance()
+        }
+        muxer.stop()
+        muxer.release()
+        extractor.release()
+    }
+
+    /**
+     * Decodes the audio track to a 24 kHz mono PCM16 WAV (first [maxSeconds]
+     * seconds), suitable as a voice-clone reference.
+     */
+    fun extractReferenceWav(mp4: File, dest: File, maxSeconds: Int = 9) {
+        val extractor = MediaExtractor()
+        extractor.setDataSource(mp4.absolutePath)
+        var track = -1
+        var format: MediaFormat? = null
+        for (i in 0 until extractor.trackCount) {
+            val f = extractor.getTrackFormat(i)
+            if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                track = i
+                format = f
+                break
+            }
+        }
+        if (track < 0 || format == null) {
+            extractor.release()
+            throw IllegalStateException("这个视频没有音轨")
+        }
+        extractor.selectTrack(track)
+        val mime = format.getString(MediaFormat.KEY_MIME)!!
+        val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        val codec = MediaCodec.createDecoderByType(mime)
+        codec.configure(format, null, null, 0)
+        codec.start()
+        val pcm = mutableListOf<Float>()
+        val maxSamples = 24000 * maxSeconds
+        val info = MediaCodec.BufferInfo()
+        var inputDone = false
+        var outputDone = false
+        while (!outputDone && pcm.size < maxSamples) {
+            if (!inputDone) {
+                val inIndex = codec.dequeueInputBuffer(10000)
+                if (inIndex >= 0) {
+                    val inBuf = codec.getInputBuffer(inIndex)!!
+                    val size = extractor.readSampleData(inBuf, 0)
+                    if (size < 0) {
+                        codec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputDone = true
+                    } else {
+                        codec.queueInputBuffer(inIndex, 0, size, extractor.sampleTime, 0)
+                        extractor.advance()
+                    }
+                }
+            }
+            val outIndex = codec.dequeueOutputBuffer(info, 10000)
+            if (outIndex >= 0) {
+                val outBuf = codec.getOutputBuffer(outIndex)!!
+                outBuf.position(info.offset)
+                outBuf.limit(info.offset + info.size)
+                val shorts = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                val frames = shorts.remaining() / channels
+                // resample to 24 kHz by linear interpolation per frame block
+                val ratio = sampleRate.toDouble() / 24000.0
+                var pos = 0.0
+                while (pos < frames - 1 && pcm.size < maxSamples) {
+                    val idx = pos.toInt()
+                    val frac = (pos - idx).toFloat()
+                    var sumA = 0f
+                    var sumB = 0f
+                    for (c in 0 until channels) {
+                        sumA += shorts.get(idx * channels + c) / 32768f
+                        sumB += shorts.get((idx + 1) * channels + c) / 32768f
+                    }
+                    val a = sumA / channels
+                    val b = sumB / channels
+                    pcm.add(a + (b - a) * frac)
+                    pos += ratio
+                }
+                codec.releaseOutputBuffer(outIndex, false)
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
+            }
+        }
+        codec.stop()
+        codec.release()
+        extractor.release()
+        if (pcm.size < 24000) throw IllegalStateException("提取到的声音太短")
+        writeWav(dest, pcm)
+    }
+
+    private fun writeWav(dest: File, samples: List<Float>) {
+        val dataSize = samples.size * 2
+        val buf = ByteBuffer.allocate(44 + dataSize).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put("RIFF".toByteArray(Charsets.US_ASCII))
+        buf.putInt(36 + dataSize)
+        buf.put("WAVE".toByteArray(Charsets.US_ASCII))
+        buf.put("fmt ".toByteArray(Charsets.US_ASCII))
+        buf.putInt(16)
+        buf.putShort(1)
+        buf.putShort(1)
+        buf.putInt(24000)
+        buf.putInt(24000 * 2)
+        buf.putShort(2)
+        buf.putShort(16)
+        buf.put("data".toByteArray(Charsets.US_ASCII))
+        buf.putInt(dataSize)
+        for (s in samples) {
+            buf.putShort((s.coerceIn(-1f, 1f) * 32767).toInt().toShort())
+        }
+        dest.writeBytes(buf.array())
+    }
+}

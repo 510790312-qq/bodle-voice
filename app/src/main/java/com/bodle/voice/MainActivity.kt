@@ -341,7 +341,7 @@ class MainActivity : Activity() {
 
     private fun animatePillTo(index: Int) {
         if (!::bottomNav.isInitialized) return
-        val target = (index + 0.5f) / 3f
+        val target = (index + 0.5f) / 4f
         pillAnimator?.cancel()
         pillAnimator = android.animation.ValueAnimator.ofFloat(bottomNav.pillFraction(), target).apply {
             duration = 380
@@ -414,7 +414,7 @@ class MainActivity : Activity() {
 
         val optionCard = card()
         optionCard.addView(label("音色", 16f, bold = true))
-        voiceSegmented = segmented(VOICES.map { it.name }, selectedVoiceIndex) { selectVoice(it) }
+        voiceSegmented = segmented(allVoices().map { it.name }, selectedVoiceIndex) { selectVoice(it) }
         optionCard.addView(voiceSegmented)
         optionCard.addView(label("生成模式", 16f, bold = true))
         optionCard.addView(segmented(listOf("快速", "高质量"), if (qualitySteps == 4) 0 else 1) {
@@ -481,7 +481,7 @@ class MainActivity : Activity() {
         voicesPage.addView(label("选择生成配音时使用的声音", 14f, color = subColor()).apply {
             setPadding(0, dp(5), 0, dp(18))
         })
-        VOICES.forEachIndexed { index, voice ->
+        allVoices().forEachIndexed { index, voice ->
             val voiceCard = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -509,6 +509,69 @@ class MainActivity : Activity() {
         }
         voicesPage.addView(label("所有音色都在手机本地离线生成，不上传文案和音频。",
             13f, color = subColor()).apply { setPadding(dp(4), dp(4), dp(4), 0) })
+
+
+        // ---------------------------------------------------------- 解析页
+        val (_, parsePage) = page()
+        parsePage.addView(label("解析下载", 30f, bold = true))
+        parsePage.addView(label("粘贴抖音分享链接，下载无水印视频和语音，还能提取声音克隆", 14f, color = subColor()).apply {
+            setPadding(0, dp(5), 0, dp(18))
+        })
+        val parseCard = card()
+        val linkInput = EditText(this).apply {
+            hint = "粘贴抖音分享链接或口令…"
+            textSize = 15f
+            setTextColor(textColor())
+            setHintTextColor(subColor())
+            background = rounded(innerColor(), 16, strokeColor())
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            minLines = 2
+            gravity = Gravity.TOP
+        }
+        parseCard.addView(linkInput, LinearLayout.LayoutParams(-1, -2))
+        val parseStatus = label("解析后可以下载无水印视频、语音，或提取声音做克隆音色。", 13f, color = subColor()).apply {
+            setPadding(dp(2), dp(12), dp(2), 0)
+        }
+        val parseBtn = Button(this).apply {
+            text = "解析"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = rounded(accentColor(), 18)
+            stateListAnimator = null
+            setOnClickListener { parseDouyinLink(linkInput.text.toString(), parseStatus) }
+        }
+        parseCard.addView(parseBtn, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(14) })
+        parseCard.addView(parseStatus)
+        parsePage.addView(parseCard)
+
+        val douyinCard = card()
+        val douyinTitle = label("", 17f, bold = true)
+        val douyinMeta = label("", 13f, color = subColor()).apply { setPadding(0, dp(6), 0, 0) }
+        douyinCard.addView(douyinTitle)
+        douyinCard.addView(douyinMeta)
+        fun parseActionBtn(text: String, primary: Boolean, action: () -> Unit): Button =
+            Button(this).apply {
+                this.text = text
+                textSize = 15f
+                if (primary) typeface = Typeface.DEFAULT_BOLD
+                setTextColor(if (primary) Color.WHITE else textColor())
+                background = rounded(
+                    if (primary) accentColor()
+                    else if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
+                    16, if (primary) null else strokeColor())
+                stateListAnimator = null
+                setOnClickListener { action() }
+                layoutParams = LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(12) }
+            }
+        douyinCard.addView(parseActionBtn("下载无水印视频", true) { downloadDouyinVideo(parseStatus) })
+        douyinCard.addView(parseActionBtn("下载语音", false) { downloadDouyinAudio(parseStatus) })
+        douyinCard.addView(parseActionBtn("提取声音克隆", false) { extractDouyinVoice(parseStatus) })
+        douyinCard.visibility = View.GONE
+        parsePage.addView(douyinCard)
+        parseResultCard = douyinCard
+        parseResultTitle = douyinTitle
+        parseResultMeta = douyinMeta
 
         // ---------------------------------------------------------- 设置页
         val (_, settingsPage) = page()
@@ -640,7 +703,7 @@ class MainActivity : Activity() {
                 outlineSpotShadowColor = Color.argb(190, 0, 0, 0)
             }
         }
-        val navData = listOf("⌂" to "配音", "♪" to "音色", "⚙" to "设置")
+        val navData = listOf("⌂" to "配音", "♪" to "音色", "⬇" to "解析", "⚙" to "设置")
         navData.forEachIndexed { index, (icon, title) ->
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1170,7 +1233,8 @@ class MainActivity : Activity() {
         referenceCache.getOrPut(path) { parseWav(path) }
 
     private fun parseWav(path: String): FloatArray {
-        val bytes = assets.open(path).use { it.readBytes() }
+        val bytes = if (path.startsWith("/")) File(path).readBytes()
+            else assets.open(path).use { it.readBytes() }
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         var offset = 12 // skip RIFF header
         while (offset + 8 <= bytes.size) {
@@ -1240,7 +1304,7 @@ class MainActivity : Activity() {
             val started = System.currentTimeMillis()
             try {
                 val engine = ensureEngine()
-                val voice = VOICES[selectedVoiceIndex]
+                val voice = allVoices()[selectedVoiceIndex.coerceIn(0, allVoices().size - 1)]
                 val ref = readReferenceWav(voice.assetPath)
                 val all = ArrayList<Float>()
                 var sampleRate = engine.sampleRate()
@@ -1344,11 +1408,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun saveToDownloads(src: File, name: String): Uri? {
+    private fun saveToDownloads(src: File, name: String, mime: String = "audio/mpeg"): Uri? {
         if (Build.VERSION.SDK_INT >= 29) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
-                put(MediaStore.Downloads.MIME_TYPE, "audio/mpeg")
+                put(MediaStore.Downloads.MIME_TYPE, mime)
                 put(MediaStore.Downloads.RELATIVE_PATH, "Download/Bodle配音")
             }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -1367,6 +1431,172 @@ class MainActivity : Activity() {
         val dest = File(dir, name)
         src.copyTo(dest, overwrite = true)
         return Uri.fromFile(dest)
+    }
+
+
+    // ------------------------------------------------------------ douyin
+    private var douyinVideo: DouyinVideo? = null
+    private var parseResultCard: LinearLayout? = null
+    private var parseResultTitle: TextView? = null
+    private var parseResultMeta: TextView? = null
+    private var douyinBusy = false
+
+    private fun allVoices(): List<Voice> {
+        val custom = mutableListOf<Voice>()
+        try {
+            val arr = org.json.JSONArray(prefs().getString("custom_voices", "[]"))
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val path = o.optString("path")
+                if (path.isNotEmpty() && File(path).exists()) {
+                    custom.add(Voice(o.optString("name"), path, o.optString("text")))
+                }
+            }
+        } catch (e: Exception) { /* ignore */ }
+        return VOICES + custom
+    }
+
+    private fun parseDouyinLink(text: String, statusView: TextView) {
+        if (douyinBusy) return
+        if (text.isBlank()) { toast("先粘贴抖音分享链接"); return }
+        douyinBusy = true
+        statusView.text = "正在解析…"
+        Thread {
+            try {
+                val video = Douyin.parse(text)
+                douyinVideo = video
+                runOnUiThread {
+                    parseResultTitle?.text = video.title
+                    val seconds = (video.durationMs / 1000).toInt()
+                    parseResultMeta?.text = "${video.author} · ${seconds} 秒"
+                    parseResultCard?.visibility = View.VISIBLE
+                    statusView.text = "解析成功，可以下载了。"
+                }
+            } catch (e: Exception) {
+                runOnUiThread { statusView.text = "解析失败：${e.message ?: "网络不可用"}" }
+            } finally {
+                douyinBusy = false
+            }
+        }.start()
+    }
+
+    private fun douyinCacheFile(video: DouyinVideo, statusView: TextView): File {
+        val cache = File(cacheDir, "douyin-${video.id}.mp4")
+        if (!cache.exists() || cache.length() == 0L) {
+            Douyin.download(video.playUrl, cache) { done, total ->
+                runOnUiThread {
+                    statusView.text = if (total > 0) {
+                        "正在下载 ${done * 100 / total}%"
+                    } else {
+                        "正在下载 %.1f MB".format(done / 1024.0 / 1024.0)
+                    }
+                }
+            }
+        }
+        return cache
+    }
+
+    private fun safeFileName(title: String): String =
+        title.replace(Regex("""[\\/:*?"<>|\s]+"""), "").take(24).ifBlank { "抖音视频" }
+
+    private fun downloadDouyinVideo(statusView: TextView) {
+        val video = douyinVideo ?: return
+        if (douyinBusy) return
+        douyinBusy = true
+        Thread {
+            try {
+                val cache = douyinCacheFile(video, statusView)
+                val name = safeFileName(video.title) + ".mp4"
+                saveToDownloads(cache, name, "video/mp4")
+                runOnUiThread { statusView.text = "无水印视频已保存到「下载/Bodle配音/$name」" }
+            } catch (e: Exception) {
+                runOnUiThread { statusView.text = "下载失败：${e.message}" }
+            } finally { douyinBusy = false }
+        }.start()
+    }
+
+    private fun downloadDouyinAudio(statusView: TextView) {
+        val video = douyinVideo ?: return
+        if (douyinBusy) return
+        douyinBusy = true
+        Thread {
+            try {
+                val cache = douyinCacheFile(video, statusView)
+                runOnUiThread { statusView.text = "正在提取语音…" }
+                val m4a = File(cacheDir, "douyin-${video.id}.m4a")
+                Douyin.extractAudioM4a(cache, m4a)
+                val name = safeFileName(video.title) + ".m4a"
+                saveToDownloads(m4a, name, "audio/mp4")
+                runOnUiThread { statusView.text = "语音已保存到「下载/Bodle配音/$name」" }
+            } catch (e: Exception) {
+                runOnUiThread { statusView.text = "下载语音失败：${e.message}" }
+            } finally { douyinBusy = false }
+        }.start()
+    }
+
+    private fun extractDouyinVoice(statusView: TextView) {
+        val video = douyinVideo ?: return
+        val nameInput = EditText(this).apply {
+            setText(video.author)
+            hint = "音色名字"
+            setSingleLine(true)
+        }
+        val textInput = EditText(this).apply {
+            hint = "视频开头说的话（逐字稿，越准越像）"
+            minLines = 2
+            gravity = Gravity.TOP
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(label("音色名字", 13f, color = subColor()))
+            addView(nameInput)
+            addView(label("参考文字", 13f, color = subColor()).apply { setPadding(0, dp(12), 0, 0) })
+            addView(textInput)
+            addView(label("会截取视频前 9 秒声音做参考。请确认你有权使用这个声音。", 12f, color = subColor()).apply {
+                setPadding(0, dp(10), 0, 0)
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("提取声音克隆")
+            .setView(container)
+            .setPositiveButton("提取并添加") { _, _ ->
+                val name = nameInput.text.toString().trim().ifBlank { video.author }
+                val refText = textInput.text.toString().trim()
+                if (refText.isEmpty()) {
+                    toast("请填写视频里说的话，克隆才像")
+                    return@setPositiveButton
+                }
+                if (douyinBusy) return@setPositiveButton
+                douyinBusy = true
+                Thread {
+                    try {
+                        val cache = douyinCacheFile(video, statusView)
+                        runOnUiThread { statusView.text = "正在提取声音…" }
+                        val dir = File(filesDir, "voices").apply { mkdirs() }
+                        val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
+                        Douyin.extractReferenceWav(cache, wav)
+                        val arr = try {
+                            org.json.JSONArray(prefs().getString("custom_voices", "[]"))
+                        } catch (e: Exception) { org.json.JSONArray() }
+                        arr.put(org.json.JSONObject().apply {
+                            put("name", name)
+                            put("path", wav.absolutePath)
+                            put("text", refText)
+                        })
+                        prefs().edit().putString("custom_voices", arr.toString()).apply()
+                        runOnUiThread {
+                            statusView.text = "音色「$name」已添加，去音色页选择它就能配音。"
+                            toast("已添加音色：$name")
+                            recreate()
+                        }
+                    } catch (e: Exception) {
+                        runOnUiThread { statusView.text = "提取失败：${e.message}" }
+                    } finally { douyinBusy = false }
+                }.start()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     companion object {
