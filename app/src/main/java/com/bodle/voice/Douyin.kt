@@ -206,7 +206,7 @@ object Douyin {
      * Decodes the audio track to a 24 kHz mono PCM16 WAV (first [maxSeconds]
      * seconds), suitable as a voice-clone reference.
      */
-    fun extractReferenceWav(mp4: File, dest: File, maxSeconds: Int = 9) {
+    fun extractReferenceWav(mp4: File, dest: File, maxSeconds: Int = 14) {
         val extractor = MediaExtractor()
         extractor.setDataSource(mp4.absolutePath)
         var track = -1
@@ -282,7 +282,25 @@ object Douyin {
         codec.release()
         extractor.release()
         if (pcm.size < 24000) throw IllegalStateException("提取到的声音太短")
-        writeWav(dest, pcm)
+        // Skip leading silence/intro, keep up to 9.5s of actual speech,
+        // trim trailing silence and loudness-normalize: a clean prompt
+        // clones far better than raw video audio.
+        val win = 2400 // 0.1s
+        fun rms(from: Int): Double {
+            var acc = 0.0; var n = 0
+            for (i in from until minOf(from + win, pcm.size)) { acc += pcm[i] * pcm[i]; n++ }
+            return if (n == 0) 0.0 else kotlin.math.sqrt(acc / n)
+        }
+        var start = 0
+        while (start + win < pcm.size && rms(start) < 0.02) start += win
+        if (start > 24000 * 4) start = 0 // speech may start quiet; don't skip too much
+        var end = minOf(pcm.size, start + 24000 * 19 / 2)
+        while (end - win > start + 24000 * 3 && rms(end - win) < 0.01) end -= win
+        val segment = pcm.subList(start, end).toMutableList()
+        val peak = segment.maxOf { kotlin.math.abs(it) }.coerceAtLeast(0.001f)
+        val gain = (0.95f / peak).coerceAtMost(4f)
+        for (i in segment.indices) segment[i] = (segment[i] * gain).coerceIn(-1f, 1f)
+        writeWav(dest, segment)
     }
 
     private fun writeWav(dest: File, samples: List<Float>) {

@@ -111,7 +111,7 @@ class MainActivity : Activity() {
             restoredInput = savedInstanceState.getString("input")
             restoredStatus = savedInstanceState.getString("status")
             restoredLastFile = savedInstanceState.getString("last_file")
-            selectedVoiceIndex = savedInstanceState.getInt("voice", 0)
+            selectedVoiceIndex = savedInstanceState.getInt("voice", prefs().getInt("selected_voice", 0))
             qualitySteps = savedInstanceState.getInt("steps", 8)
             speedIndex = savedInstanceState.getInt("speed", 1)
             currentPage = savedInstanceState.getInt("page", 2)
@@ -311,6 +311,7 @@ class MainActivity : Activity() {
 
     private fun selectVoice(index: Int) {
         selectedVoiceIndex = index
+        prefs().edit().putInt("selected_voice", index).apply()
         refreshSegmented(voiceSegmented, homeVoiceIndices().indexOf(index))
         voiceCards.forEachIndexed { i, cardView ->
             cardView.background = rounded(cardColor(), 24,
@@ -416,8 +417,11 @@ class MainActivity : Activity() {
 
         val optionCard = card()
         val homeIndices = homeVoiceIndices()
+        // Keep the highlighted home voice and the voice actually used in sync:
+        // if favorites hide the current selection, fall back to the first shown.
+        if (selectedVoiceIndex !in homeIndices) selectedVoiceIndex = homeIndices.first()
         optionCard.addView(label(
-            if (favoriteNames().isEmpty()) "音色" else "音色（收藏）", 16f, bold = true))
+            if (homeIndices.size == allVoices().size) "音色" else "音色（收藏）", 16f, bold = true))
         voiceSegmented = segmented(
             homeIndices.map { allVoices()[it].name },
             homeIndices.indexOf(selectedVoiceIndex).coerceAtLeast(0),
@@ -678,6 +682,10 @@ class MainActivity : Activity() {
         autoRow.addView(autoColumn, LinearLayout.LayoutParams(0, -2, 1f))
         autoRow.addView(Switch(this).apply {
             isChecked = autoCheckUpdate
+            thumbTintList = android.content.res.ColorStateList.valueOf(accentColor())
+            trackTintList = android.content.res.ColorStateList.valueOf(
+                Color.argb(120, Color.red(accentColor()), Color.green(accentColor()),
+                    Color.blue(accentColor())))
             setOnCheckedChangeListener { _, checked ->
                 autoCheckUpdate = checked
                 prefs().edit().putBoolean("auto_check_update", checked).apply()
@@ -685,12 +693,11 @@ class MainActivity : Activity() {
         })
         updateCard.addView(autoRow)
         updateCard.addView(divider())
+        val mirrorNow = prefs().getString("update_mirror", "") ?: ""
         updateCard.addView(settingRow("⬇", "更新加速镜像",
-            "下载强制校验 SHA-256", "直连 GitHub") {
-            AlertDialog.Builder(this)
-                .setTitle("更新加速镜像")
-                .setMessage("当前使用直连 GitHub 下载更新，并强制校验安装包大小与 SHA-256。")
-                .setPositiveButton("知道了", null).show()
+            "下载强制校验 SHA-256",
+            if (mirrorNow.isBlank()) "直连 GitHub" else mirrorNow.removePrefix("https://").trimEnd('/') + " ›") {
+            showMirrorSheet()
         })
         settingsPage.addView(updateCard)
 
@@ -926,7 +933,7 @@ class MainActivity : Activity() {
     }
 
     private fun createUpdateSheet(update: UpdateInfo): UpdateSheet {
-        val green = Color.parseColor("#B7E733")
+        val green = accentColor()
         val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
         val notes = update.notes
             .replace(Regex("(?m)^#{1,6}\\s*"), "")
@@ -949,7 +956,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.argb(36, 183, 231, 51))
+                setColor(Color.argb(36, Color.red(green), Color.green(green), Color.blue(green)))
                 setStroke(dp(2), green)
             }
         }, LinearLayout.LayoutParams(dp(58), dp(58)))
@@ -993,7 +1000,7 @@ class MainActivity : Activity() {
             textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#141414"))
-            background = rounded(green, 18)
+            background = rounded(green, 28)
             stateListAnimator = null
             setOnClickListener { startUpdateDownload(update, sheet) }
         }
@@ -1004,7 +1011,7 @@ class MainActivity : Activity() {
             setTextColor(textColor())
             background = rounded(
                 if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
-                18, strokeColor())
+                28, strokeColor())
             stateListAnimator = null
             setOnClickListener { sheet.dialog.dismiss() }
         }
@@ -1122,6 +1129,93 @@ class MainActivity : Activity() {
         }
     }
 
+
+    private fun showMirrorSheet() {
+        val green = accentColor()
+        val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
+        val input = EditText(this).apply {
+            setText(prefs().getString("update_mirror", "") ?: "")
+            hint = "https://gh-proxy.com/（留空直连）"
+            setSingleLine(true)
+            textSize = 15f
+            setTextColor(textColor())
+            setHintTextColor(subColor())
+            background = rounded(innerColor(), 28, strokeColor())
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(sheetBg, 28, strokeColor())
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+        }
+        content.addView(label("更新加速镜像", 24f, bold = true))
+        content.addView(label("留空则直连 GitHub；通过镜像下载安装包时会强制校验官方 SHA-256 与系统签名。",
+            14f, color = subColor()).apply { setPadding(0, dp(8), 0, dp(16)) })
+        content.addView(input, LinearLayout.LayoutParams(-1, -2))
+        val presets = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        listOf("直连" to "", "gh-proxy.com" to "https://gh-proxy.com/",
+            "ghfast.top" to "https://ghfast.top/").forEach { (name, value) ->
+            presets.addView(Button(this).apply {
+                text = name
+                textSize = 14f
+                setTextColor(textColor())
+                background = rounded(innerColor(), 28, strokeColor())
+                stateListAnimator = null
+                setOnClickListener { input.setText(value) }
+            }, LinearLayout.LayoutParams(-2, dp(44)).apply { rightMargin = dp(10) })
+        }
+        content.addView(presets)
+        lateinit var dialog: android.app.Dialog
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(20), 0, 0)
+        }
+        buttons.addView(Button(this).apply {
+            text = "保存"
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(onAccentColor())
+            background = rounded(green, 28)
+            stateListAnimator = null
+            setOnClickListener {
+                var v = input.text.toString().trim()
+                if (v.isNotEmpty() && !v.endsWith("/")) v += "/"
+                prefs().edit().putString("update_mirror", v).apply()
+                dialog.dismiss()
+                toast(if (v.isEmpty()) "已改为直连 GitHub" else "镜像已保存：$v")
+                recreate()
+            }
+        }, LinearLayout.LayoutParams(0, dp(56), 1f).apply { rightMargin = dp(12) })
+        buttons.addView(Button(this).apply {
+            text = "取消"
+            textSize = 16f
+            setTextColor(textColor())
+            background = rounded(
+                if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
+                28, strokeColor())
+            stateListAnimator = null
+            setOnClickListener { dialog.dismiss() }
+        }, LinearLayout.LayoutParams(0, dp(56), 1f))
+        content.addView(buttons)
+        dialog = android.app.Dialog(this).apply {
+            setContentView(content)
+            window?.apply {
+                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                setGravity(Gravity.BOTTOM)
+                setLayout(
+                    (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                )
+                attributes = attributes.apply { y = dp(18) }
+                setDimAmount(0.72f)
+            }
+        }
+        dialog.show()
+    }
+
     private fun downloadUpdateApk(
         update: UpdateInfo,
         onProgress: (downloaded: Long, total: Long) -> Unit,
@@ -1132,7 +1226,9 @@ class MainActivity : Activity() {
         val part = File(dir, "$safeName.part")
         if (part.exists()) part.delete()
 
-        val conn = (URL(update.downloadUrl).openConnection() as HttpURLConnection).apply {
+        val mirror = prefs().getString("update_mirror", "") ?: ""
+        val effectiveUrl = if (mirror.isBlank()) update.downloadUrl else mirror + update.downloadUrl
+        val conn = (URL(effectiveUrl).openConnection() as HttpURLConnection).apply {
             connectTimeout = 20000
             readTimeout = 60000
             instanceFollowRedirects = true
@@ -1556,7 +1652,31 @@ class MainActivity : Activity() {
 
     private fun extractDouyinVoice(statusView: TextView) {
         val video = douyinVideo ?: return
-        val green = Color.parseColor("#B7E733")
+        if (douyinBusy) return
+        douyinBusy = true
+        Thread {
+            try {
+                val cache = douyinCacheFile(video, statusView)
+                runOnUiThread { statusView.text = "正在提取声音…" }
+                val dir = File(filesDir, "voices").apply { mkdirs() }
+                val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
+                Douyin.extractReferenceWav(cache, wav)
+                runOnUiThread { statusView.text = "正在识别视频里说的话…" }
+                val heard = try { Asr.transcribeWav(assets, wav) } catch (e: Exception) { "" }
+                runOnUiThread {
+                    statusView.text = "声音已提取，确认名字和参考文字后添加。"
+                    showExtractSheet(video, wav, heard, statusView)
+                }
+            } catch (e: Exception) {
+                runOnUiThread { statusView.text = "提取失败：${e.message}" }
+            } finally { douyinBusy = false }
+        }.start()
+    }
+
+    private fun showExtractSheet(
+        video: DouyinVideo, wav: File, heardText: String, statusView: TextView,
+    ) {
+        val green = accentColor()
         val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
         val nameInput = EditText(this).apply {
             setText(video.author)
@@ -1565,19 +1685,19 @@ class MainActivity : Activity() {
             textSize = 16f
             setTextColor(textColor())
             setHintTextColor(subColor())
-            background = rounded(innerColor(), 16, strokeColor())
+            background = rounded(innerColor(), 28, strokeColor())
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
         val textInput = EditText(this).apply {
-            // auto-filled from the video description (hashtags stripped)
-            setText(video.descClean)
+            // auto-filled by offline ASR from the extracted speech itself
+            setText(heardText)
             hint = "视频里说的话（逐字稿，越准越像）"
             minLines = 2
             gravity = Gravity.TOP
             textSize = 16f
             setTextColor(textColor())
             setHintTextColor(subColor())
-            background = rounded(innerColor(), 16, strokeColor())
+            background = rounded(innerColor(), 28, strokeColor())
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
         val content = LinearLayout(this).apply {
@@ -1589,24 +1709,24 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.argb(36, 183, 231, 51))
+                setColor(Color.argb(36, Color.red(green), Color.green(green), Color.blue(green)))
                 setStroke(dp(2), green)
             }
         }, LinearLayout.LayoutParams(dp(58), dp(58)))
         content.addView(label("提取声音克隆", 24f, bold = true).apply { setPadding(0, dp(18), 0, 0) })
-        content.addView(label("截取视频前 9 秒声音做参考。参考文字已自动提取视频文案，可修改；请确认你有权使用这个声音。",
+        content.addView(label("已截取视频声音并自动识别出说的话，参考文字可修改；请确认你有权使用这个声音。",
             14f, color = subColor()).apply { setPadding(0, dp(8), 0, 0) })
         content.addView(label("音色名字", 13f, color = subColor()).apply { setPadding(0, dp(18), 0, dp(8)) })
         content.addView(nameInput, LinearLayout.LayoutParams(-1, -2))
-        content.addView(label("参考文字", 13f, color = subColor()).apply { setPadding(0, dp(16), 0, dp(8)) })
+        content.addView(label("参考文字（识别结果）", 13f, color = subColor()).apply { setPadding(0, dp(16), 0, dp(8)) })
         content.addView(textInput, LinearLayout.LayoutParams(-1, -2))
         lateinit var dialog: android.app.Dialog
         content.addView(Button(this).apply {
-            text = "提取并添加"
+            text = "添加并使用这个音色"
             textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#141414"))
-            background = rounded(green, 18)
+            setTextColor(onAccentColor())
+            background = rounded(green, 28)
             stateListAnimator = null
             setOnClickListener {
                 val name = nameInput.text.toString().trim().ifBlank { video.author }
@@ -1615,34 +1735,25 @@ class MainActivity : Activity() {
                     toast("请填写视频里说的话，克隆才像")
                     return@setOnClickListener
                 }
-                if (douyinBusy) return@setOnClickListener
                 dialog.dismiss()
-                douyinBusy = true
-                Thread {
-                    try {
-                        val cache = douyinCacheFile(video, statusView)
-                        runOnUiThread { statusView.text = "正在提取声音…" }
-                        val dir = File(filesDir, "voices").apply { mkdirs() }
-                        val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
-                        Douyin.extractReferenceWav(cache, wav)
-                        val arr = try {
-                            org.json.JSONArray(prefs().getString("custom_voices", "[]"))
-                        } catch (e: Exception) { org.json.JSONArray() }
-                        arr.put(org.json.JSONObject().apply {
-                            put("name", name)
-                            put("path", wav.absolutePath)
-                            put("text", refText)
-                        })
-                        prefs().edit().putString("custom_voices", arr.toString()).apply()
-                        runOnUiThread {
-                            statusView.text = "音色「$name」已添加，去音色页选择它就能配音。"
-                            toast("已添加音色：$name")
-                            recreate()
-                        }
-                    } catch (e: Exception) {
-                        runOnUiThread { statusView.text = "提取失败：${e.message}" }
-                    } finally { douyinBusy = false }
-                }.start()
+                val arr = try {
+                    org.json.JSONArray(prefs().getString("custom_voices", "[]"))
+                } catch (e: Exception) { org.json.JSONArray() }
+                arr.put(org.json.JSONObject().apply {
+                    put("name", name)
+                    put("path", wav.absolutePath)
+                    put("text", refText)
+                })
+                // New voice becomes the selected one right away.
+                val newIndex = VOICES.size + arr.length() - 1
+                prefs().edit()
+                    .putString("custom_voices", arr.toString())
+                    .putInt("selected_voice", newIndex)
+                    .apply()
+                selectedVoiceIndex = newIndex
+                statusView.text = "音色「$name」已添加并选中，去配音页直接生成。"
+                toast("已添加并选中音色：$name")
+                recreate()
             }
         }, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(20) })
         content.addView(Button(this).apply {
@@ -1651,9 +1762,9 @@ class MainActivity : Activity() {
             setTextColor(textColor())
             background = rounded(
                 if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
-                18, strokeColor())
+                28, strokeColor())
             stateListAnimator = null
-            setOnClickListener { dialog.dismiss() }
+            setOnClickListener { dialog.dismiss(); wav.delete() }
         }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(12) })
         dialog = android.app.Dialog(this).apply {
             setContentView(content)
@@ -1671,9 +1782,8 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
-
     private fun deleteCustomVoice(voice: Voice) {
-        val green = Color.parseColor("#B7E733")
+        val green = accentColor()
         val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1684,7 +1794,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.argb(36, 183, 231, 51))
+                setColor(Color.argb(36, Color.red(green), Color.green(green), Color.blue(green)))
                 setStroke(dp(2), green)
             }
         }, LinearLayout.LayoutParams(dp(58), dp(58)))
@@ -1699,7 +1809,7 @@ class MainActivity : Activity() {
             textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#141414"))
-            background = rounded(green, 18)
+            background = rounded(green, 28)
             stateListAnimator = null
             setOnClickListener {
                 dialog.dismiss()
@@ -1710,9 +1820,19 @@ class MainActivity : Activity() {
                         val o = arr.optJSONObject(i) ?: continue
                         if (o.optString("path") != voice.assetPath) kept.put(o)
                     }
+                    val deletedIndex = allVoices().indexOfFirst { it.assetPath == voice.assetPath }
                     prefs().edit().putString("custom_voices", kept.toString()).apply()
                     File(voice.assetPath).delete()
                     referenceCache.remove(voice.assetPath)
+                    // Drop the favorite entry too, unless another voice shares the name.
+                    if (allVoices().none { it.name == voice.name }) {
+                        val favs = favoriteNames().toMutableSet()
+                        if (favs.remove(voice.name)) {
+                            prefs().edit().putStringSet("favorite_voices", favs).apply()
+                        }
+                    }
+                    // Indices after the deleted voice shift down by one.
+                    if (deletedIndex >= 0 && selectedVoiceIndex > deletedIndex) selectedVoiceIndex--
                     if (selectedVoiceIndex >= allVoices().size) selectedVoiceIndex = 0
                     toast("已删除音色：${voice.name}")
                     recreate()
@@ -1727,7 +1847,7 @@ class MainActivity : Activity() {
             setTextColor(textColor())
             background = rounded(
                 if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
-                18, strokeColor())
+                28, strokeColor())
             stateListAnimator = null
             setOnClickListener { dialog.dismiss() }
         }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(12) })
