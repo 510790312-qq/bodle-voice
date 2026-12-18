@@ -53,12 +53,37 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import org.json.JSONObject
 
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.bodle.voice.glass.FloatingBottomBar
+import com.bodle.voice.glass.FloatingBottomBarItem
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+
 /**
  * Bodle 配音: offline voice cloning with ZipVoice-Distill (int8 ONNX)
  * via sherpa-onnx. The reference voice (Bodle's own recording, B version)
  * and the model are bundled in assets; everything runs on-device.
  */
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
 
     private val executor = Executors.newSingleThreadExecutor()
     private val updateExecutor = Executors.newSingleThreadExecutor()
@@ -81,7 +106,7 @@ class MainActivity : Activity() {
     private lateinit var saveBtn: Button
     private lateinit var shareBtn: Button
     private lateinit var checkUpdateBtn: TextView
-    private lateinit var bottomNav: LiquidGlassLayout
+    private val navState = mutableIntStateOf(0)
     private var selectedVoiceIndex = 0
     private var qualitySteps = 8
     private var speedIndex = 1
@@ -92,7 +117,6 @@ class MainActivity : Activity() {
     private var currentPage = 0
     private var voiceSegmented: LinearLayout? = null
     private val pageViews = mutableListOf<View>()
-    private val navItems = mutableListOf<LinearLayout>()
     private val voiceCards = mutableListOf<LinearLayout>()
     private var restoredInput: String? = null
     private var restoredStatus: String? = null
@@ -325,41 +349,12 @@ class MainActivity : Activity() {
 
     private fun showPage(index: Int) {
         currentPage = index
+        navState.intValue = index
         pageViews.forEachIndexed { i, page -> page.visibility = if (i == index) View.VISIBLE else View.GONE }
-        navItems.forEachIndexed { i, item ->
-            val selected = i == index
-            item.background = null
-            for (c in 0 until item.childCount) {
-                (item.getChildAt(c) as? TextView)?.setTextColor(
-                    if (selected) accentColor() else if (darkMode) Color.parseColor("#D8D8DE") else Color.parseColor("#55555F"))
-            }
-        }
-        if (::bottomNav.isInitialized) {
-            bottomNav.post { bottomNav.refreshBackdrop(force = true) }
-            animatePillTo(index)
-        }
-    }
-
-    private var pillAnimator: android.animation.ValueAnimator? = null
-
-    private fun animatePillTo(index: Int) {
-        if (!::bottomNav.isInitialized) return
-        val target = (index + 0.5f) / 4f
-        pillAnimator?.cancel()
-        pillAnimator = android.animation.ValueAnimator.ofFloat(bottomNav.pillFraction(), target).apply {
-            duration = 380
-            interpolator = android.view.animation.OvershootInterpolator(1.4f)
-            addUpdateListener { bottomNav.setPill(it.animatedValue as Float) }
-            start()
-        }
     }
 
     private fun applyGlass() {
-        if (::bottomNav.isInitialized) {
-            bottomNav.updateStyle(darkMode, liquidGlass, glassTransparency)
-            bottomNav.refreshBackdrop(force = true)
-            showPage(currentPage)
-        }
+        recreate()
     }
 
     private fun buildUi() {
@@ -370,7 +365,7 @@ class MainActivity : Activity() {
             View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
 
         val root = FrameLayout(this).apply { setBackgroundColor(bgColor()) }
-        pageViews.clear(); navItems.clear(); voiceCards.clear()
+        pageViews.clear(); voiceCards.clear()
 
         fun page(): Pair<ScrollView, LinearLayout> {
             val content = LinearLayout(this).apply {
@@ -381,9 +376,6 @@ class MainActivity : Activity() {
                 setBackgroundColor(bgColor())
                 isFillViewport = true
                 addView(content, FrameLayout.LayoutParams(-1, -2))
-                setOnScrollChangeListener { _, _, _, _, _ ->
-                    if (::bottomNav.isInitialized) bottomNav.refreshBackdrop()
-                }
             }
             root.addView(scroll, FrameLayout.LayoutParams(-1, -1))
             pageViews.add(scroll)
@@ -834,95 +826,68 @@ class MainActivity : Activity() {
         aboutRow.addView(label(currentVersionName(), 14f, color = subColor()))
         settingsPage.addView(aboutRow)
 
-        // ------------------------------------------------------ 液态玻璃底栏
-        bottomNav = LiquidGlassLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            updateStyle(darkMode, liquidGlass, glassTransparency)
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-            elevation = dp(26).toFloat()
-            if (Build.VERSION.SDK_INT >= 28) {
-                outlineAmbientShadowColor = Color.argb(140, 0, 0, 0)
-                outlineSpotShadowColor = Color.argb(190, 0, 0, 0)
-            }
-        }
-        val navData = listOf("⌂" to "配音", "♪" to "音色", "⬇" to "解析", "⚙" to "设置")
-        navData.forEachIndexed { index, (icon, title) ->
-            val item = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                setPadding(dp(2), dp(3), dp(2), dp(3))
-                setOnClickListener { showPage(index) }
-            }
-            item.addView(label(icon, 19f).apply { gravity = Gravity.CENTER; includeFontPadding = false })
-            item.addView(label(title, 11f).apply { gravity = Gravity.CENTER; includeFontPadding = false; setPadding(0, dp(2), 0, 0) })
-            navItems.add(item)
-            bottomNav.addView(item, LinearLayout.LayoutParams(0, -1, 1f).apply {
-                if (index > 0) leftMargin = dp(4)
-            })
-        }
-        // Slide a finger across the glass bar to switch tabs (tap still works).
-        var navDownX = 0f
-        var navLastX = 0f
-        var navSliding = false
-        val navTouchListener = View.OnTouchListener { view, event ->
-            when (event.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN -> {
-                    navDownX = event.rawX; navLastX = event.rawX; navSliding = false
+        // ------------------------------------------------------ 液态玻璃 Dock
+        // MicMask FloatingBottomBar (Kyant0/AndroidLiquidGlass) hosted in a
+        // ComposeView; the View pages are captured as the backdrop layer so
+        // the dock refracts real page content scrolling beneath it.
+        val pageContainer = root
+        val composeRoot = ComposeView(this).apply {
+            setContent {
+                val surface = ComposeColor(bgColor())
+                val backdrop = rememberLayerBackdrop {
+                    drawRect(surface, style = Fill)
+                    drawContent()
                 }
-                android.view.MotionEvent.ACTION_MOVE -> {
-                    if (kotlin.math.abs(event.rawX - navDownX) > dp(10)) navSliding = true
-                    if (navSliding && bottomNav.width > 0) {
-                        val location = IntArray(2)
-                        bottomNav.getLocationOnScreen(location)
-                        val fraction = ((event.rawX - location[0]) / bottomNav.width).coerceIn(0f, 0.999f)
-                        val stretch = 1f + (kotlin.math.abs(event.rawX - navLastX) / dp(90)).coerceIn(0f, 0.4f)
-                        pillAnimator?.cancel()
-                        bottomNav.setPill(fraction, stretch, pressed = true)
-                        val index = (fraction * navItems.size).toInt()
-                        if (index != currentPage) {
-                            currentPage = index
-                            pageViews.forEachIndexed { i, page ->
-                                page.visibility = if (i == index) View.VISIBLE else View.GONE
+                Box(Modifier.fillMaxSize()) {
+                    AndroidView(
+                        factory = { pageContainer },
+                        modifier = Modifier.fillMaxSize().layerBackdrop(backdrop),
+                    )
+                    val navData = listOf("⌂" to "配音", "♪" to "音色", "⬇" to "解析", "⚙" to "设置")
+                    FloatingBottomBar(
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                            .navigationBarsPadding().padding(bottom = 12.dp)
+                            .clickable(remember { MutableInteractionSource() }, null) {},
+                        selectedIndex = { navState.intValue },
+                        onSelected = { i -> if (i != currentPage) showPage(i) },
+                        backdrop = backdrop,
+                        tabsCount = navData.size,
+                        isDarkTheme = darkMode,
+                        accent = ComposeColor(accentColor()),
+                        surfaceContainer = ComposeColor(cardColor()),
+                        isBlurEnabled = liquidGlass,
+                        isGaussianBlurEnabled = false,
+                    ) {
+                        navData.forEachIndexed { i, (icon, title) ->
+                            FloatingBottomBarItem(
+                                onClick = { showPage(i) },
+                                modifier = Modifier.sizeIn(minWidth = 72.dp),
+                            ) {
+                                BasicText(
+                                    icon,
+                                    style = TextStyle(
+                                        color = ComposeColor(textColor()),
+                                        fontSize = 19.sp,
+                                    ),
+                                )
+                                BasicText(
+                                    title,
+                                    style = TextStyle(
+                                        color = ComposeColor(textColor()),
+                                        fontSize = 11.sp,
+                                        lineHeight = 14.sp,
+                                    ),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
-                            navItems.forEachIndexed { i, item ->
-                                for (c in 0 until item.childCount) {
-                                    (item.getChildAt(c) as? TextView)?.setTextColor(
-                                        if (i == index) accentColor()
-                                        else if (darkMode) Color.parseColor("#D8D8DE")
-                                        else Color.parseColor("#55555F"))
-                                }
-                            }
-                            view.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
                         }
                     }
-                    navLastX = event.rawX
-                }
-                android.view.MotionEvent.ACTION_UP,
-                android.view.MotionEvent.ACTION_CANCEL -> {
-                    if (navSliding) {
-                        bottomNav.setPill(bottomNav.pillFraction(), 1f, pressed = false)
-                        animatePillTo(currentPage)
-                        bottomNav.post { bottomNav.refreshBackdrop(force = true) }
-                    }
-                    navSliding = false
                 }
             }
-            false
         }
-        bottomNav.setOnTouchListener(navTouchListener)
-        navItems.forEach { it.setOnTouchListener(navTouchListener) }
-        root.clipChildren = false
-        bottomNav.clipChildren = false
-        bottomNav.clipToPadding = false
-        root.addView(bottomNav, FrameLayout.LayoutParams(-1, dp(62)).apply {
-            gravity = Gravity.BOTTOM
-            leftMargin = dp(58); rightMargin = dp(58); bottomMargin = dp(22)
-        })
-
-        setContentView(root)
+        setContentView(composeRoot)
         showPage(currentPage)
-        bottomNav.post { bottomNav.refreshBackdrop(force = true) }
     }
 
     private fun setStatus(msg: String) {
