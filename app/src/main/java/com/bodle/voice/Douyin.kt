@@ -19,6 +19,7 @@ data class DouyinVideo(
     val durationMs: Long,
     val playUrl: String, // no-watermark
     val coverUrl: String?,
+    val descClean: String = "",
 )
 
 object Douyin {
@@ -124,6 +125,10 @@ object Douyin {
             durationMs = videoObj.optLong("duration", 0L),
             playUrl = playUrl,
             coverUrl = cover,
+            descClean = video.optString("desc")
+                .replace(Regex("""#[^#\s]+"""), "")
+                .replace(Regex("""\s+"""), " ")
+                .trim(),
         )
     }
 

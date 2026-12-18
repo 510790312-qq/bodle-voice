@@ -311,7 +311,7 @@ class MainActivity : Activity() {
 
     private fun selectVoice(index: Int) {
         selectedVoiceIndex = index
-        refreshSegmented(voiceSegmented, index)
+        refreshSegmented(voiceSegmented, homeVoiceIndices().indexOf(index))
         voiceCards.forEachIndexed { i, cardView ->
             cardView.background = rounded(cardColor(), 24,
                 if (i == index) accentColor() else strokeColor())
@@ -415,8 +415,13 @@ class MainActivity : Activity() {
         home.addView(inputCard)
 
         val optionCard = card()
-        optionCard.addView(label("音色", 16f, bold = true))
-        voiceSegmented = segmented(allVoices().map { it.name }, selectedVoiceIndex) { selectVoice(it) }
+        val homeIndices = homeVoiceIndices()
+        optionCard.addView(label(
+            if (favoriteNames().isEmpty()) "音色" else "音色（收藏）", 16f, bold = true))
+        voiceSegmented = segmented(
+            homeIndices.map { allVoices()[it].name },
+            homeIndices.indexOf(selectedVoiceIndex).coerceAtLeast(0),
+        ) { selectVoice(homeIndices[it]) }
         optionCard.addView(voiceSegmented)
         optionCard.addView(label("生成模式", 16f, bold = true))
         optionCard.addView(segmented(listOf("快速", "高质量"), if (qualitySteps == 4) 0 else 1) {
@@ -506,6 +511,18 @@ class MainActivity : Activity() {
             column.addView(label(voice.name, 19f, bold = true))
             voiceCard.addView(column, LinearLayout.LayoutParams(0, -2, 1f))
             voiceCard.addView(label(if (index == selectedVoiceIndex) "✓" else "", 24f, bold = true, color = accentColor()))
+            val isFav = voice.name in favoriteNames()
+            voiceCard.addView(label(if (isFav) "★" else "☆", 22f,
+                color = if (isFav) Color.parseColor("#FFC24B") else subColor()).apply {
+                setPadding(dp(12), dp(8), dp(2), dp(8))
+                setOnClickListener { toggleFavorite(voice) }
+            })
+            if (voice.assetPath.startsWith("/")) {
+                voiceCard.addView(label("删除", 14f, color = Color.parseColor("#FF6B6B")).apply {
+                    setPadding(dp(14), dp(8), dp(2), dp(8))
+                    setOnClickListener { deleteCustomVoice(voice) }
+                })
+            }
             voiceCards.add(voiceCard)
             voicesPage.addView(voiceCard)
         }
@@ -1539,38 +1556,67 @@ class MainActivity : Activity() {
 
     private fun extractDouyinVoice(statusView: TextView) {
         val video = douyinVideo ?: return
+        val green = Color.parseColor("#B7E733")
+        val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
         val nameInput = EditText(this).apply {
             setText(video.author)
             hint = "音色名字"
             setSingleLine(true)
+            textSize = 16f
+            setTextColor(textColor())
+            setHintTextColor(subColor())
+            background = rounded(innerColor(), 16, strokeColor())
+            setPadding(dp(16), dp(14), dp(16), dp(14))
         }
         val textInput = EditText(this).apply {
-            hint = "视频开头说的话（逐字稿，越准越像）"
+            // auto-filled from the video description (hashtags stripped)
+            setText(video.descClean)
+            hint = "视频里说的话（逐字稿，越准越像）"
             minLines = 2
             gravity = Gravity.TOP
+            textSize = 16f
+            setTextColor(textColor())
+            setHintTextColor(subColor())
+            background = rounded(innerColor(), 16, strokeColor())
+            setPadding(dp(16), dp(14), dp(16), dp(14))
         }
-        val container = LinearLayout(this).apply {
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-            addView(label("音色名字", 13f, color = subColor()))
-            addView(nameInput)
-            addView(label("参考文字", 13f, color = subColor()).apply { setPadding(0, dp(12), 0, 0) })
-            addView(textInput)
-            addView(label("会截取视频前 9 秒声音做参考。请确认你有权使用这个声音。", 12f, color = subColor()).apply {
-                setPadding(0, dp(10), 0, 0)
-            })
+            background = rounded(sheetBg, 28, strokeColor())
+            setPadding(dp(24), dp(24), dp(24), dp(20))
         }
-        AlertDialog.Builder(this)
-            .setTitle("提取声音克隆")
-            .setView(container)
-            .setPositiveButton("提取并添加") { _, _ ->
+        content.addView(label("🎙", 24f, color = green).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(36, 183, 231, 51))
+                setStroke(dp(2), green)
+            }
+        }, LinearLayout.LayoutParams(dp(58), dp(58)))
+        content.addView(label("提取声音克隆", 24f, bold = true).apply { setPadding(0, dp(18), 0, 0) })
+        content.addView(label("截取视频前 9 秒声音做参考。参考文字已自动提取视频文案，可修改；请确认你有权使用这个声音。",
+            14f, color = subColor()).apply { setPadding(0, dp(8), 0, 0) })
+        content.addView(label("音色名字", 13f, color = subColor()).apply { setPadding(0, dp(18), 0, dp(8)) })
+        content.addView(nameInput, LinearLayout.LayoutParams(-1, -2))
+        content.addView(label("参考文字", 13f, color = subColor()).apply { setPadding(0, dp(16), 0, dp(8)) })
+        content.addView(textInput, LinearLayout.LayoutParams(-1, -2))
+        lateinit var dialog: android.app.Dialog
+        content.addView(Button(this).apply {
+            text = "提取并添加"
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#141414"))
+            background = rounded(green, 18)
+            stateListAnimator = null
+            setOnClickListener {
                 val name = nameInput.text.toString().trim().ifBlank { video.author }
                 val refText = textInput.text.toString().trim()
                 if (refText.isEmpty()) {
                     toast("请填写视频里说的话，克隆才像")
-                    return@setPositiveButton
+                    return@setOnClickListener
                 }
-                if (douyinBusy) return@setPositiveButton
+                if (douyinBusy) return@setOnClickListener
+                dialog.dismiss()
                 douyinBusy = true
                 Thread {
                     try {
@@ -1598,10 +1644,128 @@ class MainActivity : Activity() {
                     } finally { douyinBusy = false }
                 }.start()
             }
-            .setNegativeButton("取消", null)
-            .show()
+        }, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(20) })
+        content.addView(Button(this).apply {
+            text = "取消"
+            textSize = 16f
+            setTextColor(textColor())
+            background = rounded(
+                if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
+                18, strokeColor())
+            stateListAnimator = null
+            setOnClickListener { dialog.dismiss() }
+        }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(12) })
+        dialog = android.app.Dialog(this).apply {
+            setContentView(content)
+            window?.apply {
+                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                setGravity(Gravity.BOTTOM)
+                setLayout(
+                    (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                )
+                attributes = attributes.apply { y = dp(18) }
+                setDimAmount(0.72f)
+            }
+        }
+        dialog.show()
     }
 
+
+    private fun deleteCustomVoice(voice: Voice) {
+        val green = Color.parseColor("#B7E733")
+        val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(sheetBg, 28, strokeColor())
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+        }
+        content.addView(label("🗑", 24f, color = green).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(36, 183, 231, 51))
+                setStroke(dp(2), green)
+            }
+        }, LinearLayout.LayoutParams(dp(58), dp(58)))
+        content.addView(label("删除音色「${voice.name}」？", 22f, bold = true).apply {
+            setPadding(0, dp(18), 0, 0)
+        })
+        content.addView(label("删除后这个音色就没了，提取的声音文件也会一起删掉。内置音色不受影响。",
+            14f, color = subColor()).apply { setPadding(0, dp(8), 0, 0) })
+        lateinit var dialog: android.app.Dialog
+        content.addView(Button(this).apply {
+            text = "删除"
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#141414"))
+            background = rounded(green, 18)
+            stateListAnimator = null
+            setOnClickListener {
+                dialog.dismiss()
+                try {
+                    val arr = org.json.JSONArray(prefs().getString("custom_voices", "[]"))
+                    val kept = org.json.JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        if (o.optString("path") != voice.assetPath) kept.put(o)
+                    }
+                    prefs().edit().putString("custom_voices", kept.toString()).apply()
+                    File(voice.assetPath).delete()
+                    referenceCache.remove(voice.assetPath)
+                    if (selectedVoiceIndex >= allVoices().size) selectedVoiceIndex = 0
+                    toast("已删除音色：${voice.name}")
+                    recreate()
+                } catch (e: Exception) {
+                    toast("删除失败：${e.message}")
+                }
+            }
+        }, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(20) })
+        content.addView(Button(this).apply {
+            text = "取消"
+            textSize = 16f
+            setTextColor(textColor())
+            background = rounded(
+                if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
+                18, strokeColor())
+            stateListAnimator = null
+            setOnClickListener { dialog.dismiss() }
+        }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(12) })
+        dialog = android.app.Dialog(this).apply {
+            setContentView(content)
+            window?.apply {
+                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                setGravity(Gravity.BOTTOM)
+                setLayout(
+                    (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                )
+                attributes = attributes.apply { y = dp(18) }
+                setDimAmount(0.72f)
+            }
+        }
+        dialog.show()
+    }
+
+
+    private fun favoriteNames(): Set<String> =
+        prefs().getStringSet("favorite_voices", emptySet()) ?: emptySet()
+
+    private fun homeVoiceIndices(): List<Int> {
+        val voices = allVoices()
+        val favs = favoriteNames()
+        val indices = voices.indices.filter { voices[it].name in favs }
+        return if (indices.isEmpty()) voices.indices.toList() else indices
+    }
+
+    private fun toggleFavorite(voice: Voice) {
+        val favs = favoriteNames().toMutableSet()
+        val added = if (voice.name in favs) { favs.remove(voice.name); false }
+            else { favs.add(voice.name); true }
+        prefs().edit().putStringSet("favorite_voices", favs).apply()
+        toast(if (added) "已收藏音色：${voice.name}，配音页会显示" else "已取消收藏：${voice.name}")
+        recreate()
+    }
 
     // ------------------------------------------------------------ theme
     private val themePresets = listOf(
