@@ -336,34 +336,109 @@ class LiquidGlassLayout(context: Context) : LinearLayout(context) {
         paint.reset()
         paint.isAntiAlias = true
 
-        // Draggable glass selection pill (drawn behind the labels)
+        super.onDraw(canvas)
+    }
+
+    private var childBitmap: Bitmap? = null
+
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
+        drawPillLens(canvas)
+    }
+
+    // The selection pill is a lens ABOVE the labels: whatever text/icon is
+    // under it gets magnified and bent at the pill edge (light refraction),
+    // instead of the pill sliding behind flat labels.
+    private fun drawPillLens(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0 || h <= 0) return
         val pillW = (w / 3f - 14f) * pillStretch
         val pillH = h - if (pillPressed) 10f else 14f
         val cx = (pillFraction * w).coerceIn(pillW / 2f + 4f, w - pillW / 2f - 4f)
         val pillRect = RectF(cx - pillW / 2f, (h - pillH) / 2f, cx + pillW / 2f, (h + pillH) / 2f)
         val pillRadius = pillH / 2f
+        val pillPath = Path().apply { addRoundRect(pillRect, pillRadius, pillRadius, Path.Direction.CW) }
+
+        // snapshot of the labels/icons only
+        val bmp = childBitmap?.takeIf { it.width == width && it.height == height }
+            ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { childBitmap = it }
+        bmp.eraseColor(Color.TRANSPARENT)
+        val childCanvas = Canvas(bmp)
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            childCanvas.save()
+            childCanvas.translate(child.left.toFloat(), child.top.toFloat())
+            child.draw(childCanvas)
+            childCanvas.restore()
+        }
+
+        paint.reset()
+        paint.isAntiAlias = true
+        // glass body
         paint.shader = LinearGradient(
             pillRect.left, pillRect.top, pillRect.right, pillRect.bottom,
             if (darkMode) intArrayOf(
-                Color.argb(if (pillPressed) 150 else 112, 255, 255, 255),
-                Color.argb(58, 190, 210, 240),
-                Color.argb(if (pillPressed) 120 else 84, 255, 255, 255),
+                Color.argb(if (pillPressed) 96 else 64, 255, 255, 255),
+                Color.argb(34, 190, 210, 240),
+                Color.argb(if (pillPressed) 80 else 48, 255, 255, 255),
             ) else intArrayOf(
-                Color.argb(225, 255, 255, 255),
-                Color.argb(160, 220, 235, 252),
-                Color.argb(200, 255, 255, 255),
+                Color.argb(150, 255, 255, 255),
+                Color.argb(90, 220, 235, 252),
+                Color.argb(130, 255, 255, 255),
             ),
             floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP,
         )
         canvas.drawRoundRect(pillRect, pillRadius, pillRadius, paint)
         paint.shader = null
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 2f
-        paint.color = Color.argb(if (pillPressed) 210 else 150, 255, 255, 255)
-        canvas.drawRoundRect(pillRect, pillRadius, pillRadius, paint)
+
+        // refracted labels: magnified through the lens centre
+        val satMatrix = ColorMatrix().apply { setSaturation(1.6f) }
+        paint.colorFilter = ColorMatrixColorFilter(satMatrix)
+        canvas.save()
+        canvas.clipPath(pillPath)
+        canvas.save()
+        canvas.scale(1.28f, 1.28f, cx, h / 2f)
+        canvas.drawBitmap(bmp, 0f, 0f, paint)
+        canvas.restore()
+        // stronger bend in the edge band
+        val edgePath = Path().apply {
+            addRoundRect(pillRect, pillRadius, pillRadius, Path.Direction.CW)
+            val inner = RectF(
+                pillRect.left + h * 0.16f, pillRect.top + h * 0.16f,
+                pillRect.right - h * 0.16f, pillRect.bottom - h * 0.16f,
+            )
+            addRoundRect(inner, (pillRadius - h * 0.16f).coerceAtLeast(1f),
+                (pillRadius - h * 0.16f).coerceAtLeast(1f), Path.Direction.CCW)
+        }
+        canvas.clipPath(edgePath)
+        canvas.save()
+        canvas.scale(1.55f, 1.55f, cx, h / 2f)
+        paint.alpha = 220
+        canvas.drawBitmap(bmp, 0f, 0f, paint)
+        canvas.restore()
+        canvas.restore()
         paint.reset()
         paint.isAntiAlias = true
 
-        super.onDraw(canvas)
+        // specular sheen + rim over the lens
+        paint.shader = LinearGradient(
+            pillRect.left, pillRect.top, pillRect.right, pillRect.bottom,
+            intArrayOf(
+                Color.argb(if (pillPressed) 120 else 84, 255, 255, 255),
+                Color.argb(0, 255, 255, 255),
+                Color.argb(0, 255, 255, 255),
+                Color.argb(if (pillPressed) 90 else 60, 255, 255, 255),
+            ),
+            floatArrayOf(0f, 0.35f, 0.65f, 1f), Shader.TileMode.CLAMP,
+        )
+        canvas.drawRoundRect(pillRect, pillRadius, pillRadius, paint)
+        paint.shader = null
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2.2f
+        paint.color = Color.argb(if (pillPressed) 230 else 170, 255, 255, 255)
+        canvas.drawRoundRect(pillRect, pillRadius, pillRadius, paint)
+        paint.reset()
+        paint.isAntiAlias = true
     }
 }
