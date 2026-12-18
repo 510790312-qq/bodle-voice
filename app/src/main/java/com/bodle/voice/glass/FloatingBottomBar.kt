@@ -143,6 +143,8 @@ fun FloatingBottomBar(
     accent: Color = Color(0xFF5EA8FF),
     surfaceContainer: Color = Color(0xFF17171A),
     isBlurEnabled: Boolean = true,
+    // Background alpha of the dock surface (settings transparency slider).
+    containerAlpha: Float = 0.4f,
     // 液态玻璃关闭时的普通高斯模糊
     isGaussianBlurEnabled: Boolean = false,
     content: @Composable RowScope.() -> Unit,
@@ -153,9 +155,8 @@ fun FloatingBottomBar(
     // 液态玻璃关闭但开了模糊时, 底色交给模糊的混合色, 自身保持透明
     val gaussianBlurBackdrop = if (!isBlurEnabled && isGaussianBlurEnabled) backdrop else null
     val containerColor = when {
-        isBlurEnabled -> surfaceContainer.copy(0.4f)
         gaussianBlurBackdrop != null -> Color.Transparent
-        else -> surfaceContainer
+        else -> surfaceContainer.copy(containerAlpha.coerceIn(0.05f, 0.95f))
     }
 
     val tabsBackdrop = rememberLayerBackdrop()

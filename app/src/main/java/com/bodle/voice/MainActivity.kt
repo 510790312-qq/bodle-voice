@@ -16,6 +16,8 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -62,7 +64,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,7 +83,7 @@ import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 
 /**
- * Bodle 配音: offline voice cloning with ZipVoice-Distill (int8 ONNX)
+ * X配音: offline voice cloning with ZipVoice-Distill (int8 ONNX)
  * via sherpa-onnx. The reference voice (Bodle's own recording, B version)
  * and the model are bundled in assets; everything runs on-device.
  */
@@ -107,12 +111,24 @@ class MainActivity : ComponentActivity() {
     private lateinit var shareBtn: Button
     private lateinit var checkUpdateBtn: TextView
     private val navState = mutableIntStateOf(0)
+    // Dock appearance as Compose state so the transparency slider and the
+    // glass-style switch update the dock live, without recreating the page.
+    private val dockAlphaState = mutableFloatStateOf(0.25f)
+    private val liquidGlassState = mutableStateOf(true)
     private var selectedVoiceIndex = 0
     private var qualitySteps = 8
-    private var speedIndex = 1
+    private var speed = 1.0f
+    private var restoredSpeed: Float? = null
     private var darkMode = true
     private var liquidGlass = true
     private var glassTransparency = 75
+    private var speedSeek: SeekBar? = null
+    private var speedValueLabel: TextView? = null
+    private var savedSpeedLabel: TextView? = null
+    private var voicesScroll: ScrollView? = null
+    private var voiceCardsContainer: LinearLayout? = null
+    private var voiceSearchEmpty: TextView? = null
+    private var backToTopBtn: Button? = null
     private var autoCheckUpdate = true
     private var currentPage = 0
     private var voiceSegmented: LinearLayout? = null
@@ -130,6 +146,8 @@ class MainActivity : ComponentActivity() {
         darkMode = p.getBoolean("dark_mode", true)
         liquidGlass = p.getBoolean("liquid_glass", true)
         glassTransparency = p.getInt("glass_transparency", 75)
+        dockAlphaState.floatValue = alphaFromTransparency(glassTransparency)
+        liquidGlassState.value = liquidGlass
         autoCheckUpdate = p.getBoolean("auto_check_update", true)
         if (savedInstanceState != null) {
             restoredInput = savedInstanceState.getString("input")
@@ -137,7 +155,8 @@ class MainActivity : ComponentActivity() {
             restoredLastFile = savedInstanceState.getString("last_file")
             selectedVoiceIndex = savedInstanceState.getInt("voice", prefs().getInt("selected_voice", 0))
             qualitySteps = savedInstanceState.getInt("steps", 8)
-            speedIndex = savedInstanceState.getInt("speed", 1)
+            restoredSpeed = savedInstanceState.getFloat("speed", 1.0f)
+            speed = restoredSpeed ?: 1.0f
             currentPage = savedInstanceState.getInt("page", 2)
             restoredLastFile?.let { lastFile = File(it) }
         }
@@ -155,7 +174,7 @@ class MainActivity : ComponentActivity() {
         outState.putString("last_file", lastFile?.absolutePath)
         outState.putInt("voice", selectedVoiceIndex)
         outState.putInt("steps", qualitySteps)
-        outState.putInt("speed", speedIndex)
+        outState.putFloat("speed", speed)
         outState.putInt("page", currentPage)
     }
 
@@ -197,35 +216,6 @@ class MainActivity : ComponentActivity() {
             setColor(color)
             if (stroke != null) setStroke(dp(1), stroke)
         }
-
-    private fun glassDrawable(): GradientDrawable {
-        val opacity = (100 - glassTransparency).coerceIn(12, 92)
-        val baseAlpha = (opacity * 255 / 100).coerceIn(30, 235)
-        val colors = if (darkMode) {
-            if (liquidGlass) intArrayOf(
-                Color.argb((baseAlpha + 55).coerceAtMost(255), 255, 255, 255),
-                Color.argb(baseAlpha, 120, 130, 150),
-                Color.argb((baseAlpha - 25).coerceAtLeast(18), 40, 42, 52),
-            ) else intArrayOf(
-                Color.argb((baseAlpha + 70).coerceAtMost(255), 58, 58, 64),
-                Color.argb((baseAlpha + 45).coerceAtMost(255), 38, 38, 44),
-            )
-        } else {
-            if (liquidGlass) intArrayOf(
-                Color.argb(235, 255, 255, 255),
-                Color.argb((baseAlpha + 110).coerceAtMost(245), 225, 235, 250),
-                Color.argb((baseAlpha + 80).coerceAtMost(230), 205, 218, 238),
-            ) else intArrayOf(
-                Color.argb(242, 255, 255, 255),
-                Color.argb(232, 238, 240, 246),
-            )
-        }
-        return GradientDrawable(GradientDrawable.Orientation.TL_BR, colors).apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(36).toFloat()
-            setStroke(dp(1), if (darkMode) Color.argb(105, 255, 255, 255) else Color.argb(160, 255, 255, 255))
-        }
-    }
 
     private fun label(text: String, size: Float = 16f, bold: Boolean = false, color: Int = textColor()): TextView =
         TextView(this).apply {
@@ -299,6 +289,56 @@ class MainActivity : ComponentActivity() {
         buttons.forEachIndexed { i, tv -> styleSegment(tv, i == selected) }
     }
 
+    /**
+     * Two-option slider (SeekBar max=1) with left/right labels.
+     * onSelect fires as the thumb settles on a step; onSettled fires when
+     * the finger lifts (used for dark mode, which recreates the activity).
+     */
+    private fun twoStepSlider(
+        left: String, right: String, selected: Int,
+        onSelect: (Int) -> Unit, onSettled: ((Int) -> Unit)? = null,
+    ): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(if (darkMode) Color.parseColor("#232327") else Color.parseColor("#E9E9EF"), 24, strokeColor())
+            setPadding(dp(16), dp(10), dp(16), dp(8))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(14) }
+        }
+        val leftLabel = label(left, 15f)
+        val rightLabel = label(right, 15f).apply { gravity = Gravity.END }
+        fun refreshLabels(sel: Int) {
+            leftLabel.setTextColor(if (sel == 0) textColor() else subColor())
+            leftLabel.typeface = if (sel == 0) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            rightLabel.setTextColor(if (sel == 1) textColor() else subColor())
+            rightLabel.typeface = if (sel == 1) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+        val labelRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        labelRow.addView(leftLabel, LinearLayout.LayoutParams(0, -2, 1f))
+        labelRow.addView(rightLabel, LinearLayout.LayoutParams(0, -2, 1f))
+        container.addView(labelRow)
+        refreshLabels(selected)
+        container.addView(SeekBar(this).apply {
+            max = 1
+            progress = selected.coerceIn(0, 1)
+            progressTintList = android.content.res.ColorStateList.valueOf(accentColor())
+            thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                    refreshLabels(value)
+                    if (fromUser) onSelect(value)
+                }
+                override fun onStartTrackingTouch(bar: SeekBar?) {}
+                override fun onStopTrackingTouch(bar: SeekBar?) {
+                    val value = bar?.progress ?: selected
+                    bar?.progress = value
+                    refreshLabels(value)
+                    onSettled?.invoke(value)
+                }
+            })
+        }, LinearLayout.LayoutParams(-1, -2))
+        return container
+    }
+
     private fun divider(): View = View(this).apply {
         setBackgroundColor(strokeColor())
         layoutParams = LinearLayout.LayoutParams(-1, dp(1)).apply {
@@ -333,6 +373,79 @@ class MainActivity : ComponentActivity() {
         return row
     }
 
+    /** Transparency % -> dock background alpha (more % = more see-through). */
+    private fun alphaFromTransparency(pct: Int): Float =
+        (1f - pct / 100f).coerceIn(0.05f, 0.95f)
+
+    private fun formatSpeed(v: Float): String = String.format(Locale.US, "%.2fx", v)
+
+    private fun currentVoiceName(): String =
+        allVoices().getOrNull(selectedVoiceIndex)?.name ?: ""
+
+    private fun savedSpeedFor(name: String): Float? {
+        val key = "voice_speed_$name"
+        return if (prefs().contains(key)) prefs().getFloat(key, 1.0f) else null
+    }
+
+    private fun refreshSavedSpeedLabel() {
+        val label = savedSpeedLabel ?: return
+        val name = currentVoiceName()
+        val saved = savedSpeedFor(name)
+        label.text = when {
+            saved == null -> "未保存（$name）"
+            kotlin.math.abs(saved - speed) > 0.001f ->
+                "已保存 ${formatSpeed(saved)}，当前 ${formatSpeed(speed)} 未保存"
+            else -> "已保存 ${formatSpeed(saved)}（$name）"
+        }
+    }
+
+    /** Load the saved speed for the selected voice (default 1.0x). */
+    private fun applySavedSpeedForCurrentVoice(initial: Boolean = false) {
+        speed = if (initial && restoredSpeed != null) restoredSpeed!!
+            else savedSpeedFor(currentVoiceName()) ?: 1.0f
+        speedSeek?.progress = Math.round((speed - 0.5f) / 0.05f).coerceIn(0, 20)
+        speedValueLabel?.text = formatSpeed(speed)
+        refreshSavedSpeedLabel()
+    }
+
+    private fun pinnedNames(): Set<String> =
+        prefs().getStringSet("pinned_voices", emptySet()) ?: emptySet()
+
+    /** Pinned voice cards first; voiceCards indices (allVoices order) unchanged. */
+    private fun reorderVoiceCards() {
+        val container = voiceCardsContainer ?: return
+        val pinned = pinnedNames()
+        val voices = allVoices()
+        val ordered = voiceCards.withIndex()
+            .sortedByDescending { voices.getOrNull(it.index)?.name in pinned }
+            .map { it.value }
+        container.removeAllViews()
+        ordered.forEach { container.addView(it) }
+    }
+
+    private fun togglePinned(voiceName: String, pinLabel: TextView) {
+        val pinned = pinnedNames().toMutableSet()
+        val added = if (voiceName in pinned) { pinned.remove(voiceName); false }
+            else { pinned.add(voiceName); true }
+        prefs().edit().putStringSet("pinned_voices", pinned).apply()
+        pinLabel.alpha = if (added) 1f else 0.35f
+        reorderVoiceCards()
+        toast(if (added) "已置顶音色：$voiceName" else "已取消置顶：$voiceName")
+    }
+
+    private fun filterVoiceCards(query: String) {
+        val q = query.trim().lowercase()
+        val voices = allVoices()
+        var visible = 0
+        voiceCards.forEachIndexed { i, cardView ->
+            val match = q.isEmpty() ||
+                (voices.getOrNull(i)?.name?.lowercase()?.contains(q) == true)
+            cardView.visibility = if (match) View.VISIBLE else View.GONE
+            if (match) visible++
+        }
+        voiceSearchEmpty?.visibility = if (visible == 0) View.VISIBLE else View.GONE
+    }
+
     private fun selectVoice(index: Int) {
         selectedVoiceIndex = index
         prefs().edit().putInt("selected_voice", index).apply()
@@ -345,16 +458,14 @@ class MainActivity : ComponentActivity() {
                 setTextColor(accentColor())
             }
         }
+        applySavedSpeedForCurrentVoice()
     }
 
     private fun showPage(index: Int) {
         currentPage = index
         navState.intValue = index
         pageViews.forEachIndexed { i, page -> page.visibility = if (i == index) View.VISIBLE else View.GONE }
-    }
-
-    private fun applyGlass() {
-        recreate()
+        backToTopBtn?.visibility = if (index == 1) View.VISIBLE else View.GONE
     }
 
     private fun buildUi() {
@@ -384,7 +495,7 @@ class MainActivity : ComponentActivity() {
 
         // ---------------------------------------------------------- 配音页
         val (_, home) = page()
-        home.addView(label("Bodle 配音", 30f, bold = true))
+        home.addView(label("X配音", 30f, bold = true))
         home.addView(label("离线声音克隆 · 输入文字就能生成", 14f, color = subColor()).apply {
             setPadding(0, dp(5), 0, dp(18))
         })
@@ -420,15 +531,62 @@ class MainActivity : ComponentActivity() {
         ) { selectVoice(homeIndices[it]) }
         optionCard.addView(voiceSegmented)
         optionCard.addView(label("生成模式", 16f, bold = true))
-        optionCard.addView(segmented(listOf("快速", "高质量"), if (qualitySteps == 4) 0 else 1) {
-            qualitySteps = if (it == 0) 4 else 8
+        optionCard.addView(twoStepSlider("快速", "高质量", if (qualitySteps == 4) 0 else 1, { index ->
+            qualitySteps = if (index == 0) 4 else 8
+        }))
+        val speedTitleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        speedTitleRow.addView(label("语速", 16f, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
+        speedValueLabel = label(formatSpeed(speed), 15f, color = subColor())
+        speedTitleRow.addView(speedValueLabel)
+        optionCard.addView(speedTitleRow)
+        // 0.50x–1.50x in 0.05 steps (progress 0..20)
+        speedSeek = SeekBar(this).apply {
+            max = 20
+            progress = Math.round((speed - 0.5f) / 0.05f).coerceIn(0, 20)
+            progressTintList = android.content.res.ColorStateList.valueOf(accentColor())
+            thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        speed = 0.5f + value * 0.05f
+                        speedValueLabel?.text = formatSpeed(speed)
+                        refreshSavedSpeedLabel()
+                    }
+                }
+                override fun onStartTrackingTouch(bar: SeekBar?) {}
+                override fun onStopTrackingTouch(bar: SeekBar?) {}
+            })
+        }
+        optionCard.addView(speedSeek, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(4); bottomMargin = dp(6)
         })
-        optionCard.addView(label("语速", 16f, bold = true))
-        optionCard.addView(segmented(listOf("0.9x", "1.0x", "1.1x", "1.2x"), speedIndex) {
-            speedIndex = it
-        }.apply {
-            (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
-        })
+        val saveSpeedRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        saveSpeedRow.addView(Button(this).apply {
+            text = "保存语速"
+            textSize = 15f
+            setTextColor(onAccentColor())
+            background = rounded(accentColor(), 22)
+            stateListAnimator = null
+            setPadding(dp(20), 0, dp(20), 0)
+            setOnClickListener {
+                val name = currentVoiceName()
+                prefs().edit().putFloat("voice_speed_$name", speed).apply()
+                refreshSavedSpeedLabel()
+                toast("已保存「$name」语速 ${formatSpeed(speed)}，下次选它自动用这个语速")
+            }
+        }, LinearLayout.LayoutParams(-2, dp(46)))
+        savedSpeedLabel = label("", 13f, color = subColor()).apply {
+            setPadding(dp(14), 0, 0, 0)
+        }
+        saveSpeedRow.addView(savedSpeedLabel, LinearLayout.LayoutParams(0, -2, 1f))
+        optionCard.addView(saveSpeedRow)
+        applySavedSpeedForCurrentVoice(initial = true)
         home.addView(optionCard)
 
         generateBtn = Button(this).apply {
@@ -474,16 +632,35 @@ class MainActivity : ComponentActivity() {
         actionRow.addView(shareBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
         resultCard.addView(actionRow)
         resultCard.addView(label(
-            "长文案会自动按句拆分生成再拼接。保存的音频是 MP3 格式，在「下载/Bodle配音」文件夹。",
+            "长文案会自动按句拆分生成再拼接。保存的音频是 MP3 格式，在「下载/X配音」文件夹。",
             13f, color = subColor()).apply { setPadding(0, dp(14), 0, 0) })
         home.addView(resultCard)
 
         // ---------------------------------------------------------- 音色页
-        val (_, voicesPage) = page()
+        val (voicesScrollView, voicesPage) = page()
+        voicesScroll = voicesScrollView
         voicesPage.addView(label("音色", 30f, bold = true))
         voicesPage.addView(label("选择生成配音时使用的声音", 14f, color = subColor()).apply {
             setPadding(0, dp(5), 0, dp(14))
         })
+        val voiceSearch = EditText(this).apply {
+            hint = "搜索音色…"
+            isSingleLine = true
+            textSize = 16f
+            setTextColor(textColor())
+            setHintTextColor(subColor())
+            background = rounded(innerColor(), 18, strokeColor())
+            setPadding(dp(16), dp(13), dp(16), dp(13))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    filterVoiceCards(s?.toString() ?: "")
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+        }
+        voicesPage.addView(voiceSearch)
         val voiceStatusLabel = label("", 13f, color = subColor()).apply {
             setPadding(dp(2), dp(10), dp(2), dp(14))
         }
@@ -510,6 +687,9 @@ class MainActivity : ComponentActivity() {
         }, LinearLayout.LayoutParams(0, dp(56), 1f))
         voicesPage.addView(addRow)
         voicesPage.addView(voiceStatusLabel)
+        val cardsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        voiceCardsContainer = cardsContainer
+        voicesPage.addView(cardsContainer)
         allVoices().forEachIndexed { index, voice ->
             val voiceCard = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -539,6 +719,12 @@ class MainActivity : ComponentActivity() {
                 setPadding(dp(12), dp(8), dp(2), dp(8))
                 setOnClickListener { toggleFavorite(voice) }
             })
+            val isPinned = voice.name in pinnedNames()
+            voiceCard.addView(label("📌", 18f).apply {
+                alpha = if (isPinned) 1f else 0.35f
+                setPadding(dp(10), dp(8), dp(2), dp(8))
+                setOnClickListener { togglePinned(voice.name, this) }
+            })
             if (voice.assetPath.startsWith("/")) {
                 voiceCard.addView(label("删除", 14f, color = Color.parseColor("#FF6B6B")).apply {
                     setPadding(dp(14), dp(8), dp(2), dp(8))
@@ -546,8 +732,15 @@ class MainActivity : ComponentActivity() {
                 })
             }
             voiceCards.add(voiceCard)
-            voicesPage.addView(voiceCard)
+            cardsContainer.addView(voiceCard)
         }
+        reorderVoiceCards()
+        voiceSearchEmpty = label("没有找到匹配的音色", 15f, color = subColor()).apply {
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(0, dp(18), 0, dp(18))
+        }
+        voicesPage.addView(voiceSearchEmpty)
         voicesPage.addView(label("所有音色都在手机本地离线生成，不上传文案和音频。",
             13f, color = subColor()).apply { setPadding(dp(4), dp(4), dp(4), 0) })
 
@@ -713,14 +906,16 @@ class MainActivity : ComponentActivity() {
 
         val appearance = card()
         appearance.addView(label("模式", 17f))
-        appearance.addView(segmented(listOf("浅色模式", "深色模式"), if (darkMode) 1 else 0) { index ->
-            val newDark = index == 1
-            if (newDark != darkMode) {
-                darkMode = newDark
-                prefs().edit().putBoolean("dark_mode", darkMode).apply()
-                recreate()
-            }
-        })
+        appearance.addView(twoStepSlider("浅色模式", "深色模式", if (darkMode) 1 else 0,
+            onSelect = { /* wait for the finger to lift before recreating */ },
+            onSettled = { index ->
+                val newDark = index == 1
+                if (newDark != darkMode) {
+                    darkMode = newDark
+                    prefs().edit().putBoolean("dark_mode", darkMode).apply()
+                    recreate()
+                }
+            }))
         val themeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -742,19 +937,21 @@ class MainActivity : ComponentActivity() {
         val transparencyValue = label("$glassTransparency%", 15f, color = subColor())
         transparencyTitle.addView(transparencyValue)
         appearance.addView(transparencyTitle)
-        appearance.addView(label("底部导航和玻璃面的通透程度", 13f, color = subColor()).apply {
+        appearance.addView(label("底部导航栏背景的透明度，拖动实时生效", 13f, color = subColor()).apply {
             setPadding(0, dp(4), 0, dp(6))
         })
         appearance.addView(SeekBar(this).apply {
-            max = 90
-            progress = glassTransparency.coerceIn(0, 90)
+            max = 95
+            progress = glassTransparency.coerceIn(0, 95)
             progressTintList = android.content.res.ColorStateList.valueOf(accentColor())
             thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
                     glassTransparency = value
                     transparencyValue.text = "$value%"
-                    applyGlass()
+                    // Live-update the dock background alpha only; recreating
+                    // the whole page on every tick was the drag jank.
+                    dockAlphaState.floatValue = alphaFromTransparency(value)
                 }
                 override fun onStartTrackingTouch(bar: SeekBar?) {}
                 override fun onStopTrackingTouch(bar: SeekBar?) {
@@ -764,11 +961,11 @@ class MainActivity : ComponentActivity() {
         }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
 
         appearance.addView(label("玻璃质感", 17f))
-        appearance.addView(segmented(listOf("液态玻璃", "毛玻璃"), if (liquidGlass) 0 else 1) { index ->
+        appearance.addView(twoStepSlider("液态玻璃", "毛玻璃", if (liquidGlass) 0 else 1, { index ->
             liquidGlass = index == 0
+            liquidGlassState.value = liquidGlass
             prefs().edit().putBoolean("liquid_glass", liquidGlass).apply()
-            applyGlass()
-        }.apply { (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0 })
+        }).apply { (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0 })
         settingsPage.addView(appearance)
 
         val updateCard = card()
@@ -818,13 +1015,34 @@ class MainActivity : ComponentActivity() {
             isFocusable = false
         }
         val aboutColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        aboutColumn.addView(label("关于 Bodle 配音", 15f, color = subColor()))
+        aboutColumn.addView(label("关于 X配音", 15f, color = subColor()))
         aboutColumn.addView(label("ZipVoice + sherpa-onnx · 完全离线生成", 12f, color = subColor()).apply {
             setPadding(0, dp(3), 0, 0)
         })
         aboutRow.addView(aboutColumn, LinearLayout.LayoutParams(0, -2, 1f))
         aboutRow.addView(label(currentVersionName(), 14f, color = subColor()))
         settingsPage.addView(aboutRow)
+
+        // 音色页右下角置顶按钮（悬浮在 Dock 上方，仅音色页显示）
+        backToTopBtn = Button(this).apply {
+            text = "↑"
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(onAccentColor())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL; setColor(accentColor())
+            }
+            stateListAnimator = null
+            elevation = dp(6).toFloat()
+            contentDescription = "回到顶部"
+            visibility = View.GONE
+            setOnClickListener { voicesScroll?.smoothScrollTo(0, 0) }
+        }
+        root.addView(backToTopBtn, FrameLayout.LayoutParams(dp(52), dp(52)).apply {
+            gravity = Gravity.BOTTOM or Gravity.END
+            rightMargin = dp(18)
+            bottomMargin = dp(96)
+        })
 
         // ------------------------------------------------------ 液态玻璃 Dock
         // MicMask FloatingBottomBar (Kyant0/AndroidLiquidGlass) hosted in a
@@ -855,7 +1073,8 @@ class MainActivity : ComponentActivity() {
                         isDarkTheme = darkMode,
                         accent = ComposeColor(accentColor()),
                         surfaceContainer = ComposeColor(cardColor()),
-                        isBlurEnabled = liquidGlass,
+                        isBlurEnabled = liquidGlassState.value,
+                        containerAlpha = dockAlphaState.floatValue,
                         isGaussianBlurEnabled = false,
                     ) {
                         navData.forEachIndexed { i, (icon, title) ->
@@ -978,7 +1197,7 @@ class MainActivity : ComponentActivity() {
             val digest = asset.optString("digest").trim()
             return UpdateInfo(
                 version = version,
-                title = json.optString("name").ifBlank { "Bodle 配音 v$version" },
+                title = json.optString("name").ifBlank { "X配音 v$version" },
                 notes = json.optString("body").trim(),
                 apkName = asset.optString("name").ifBlank { "BodleVoice-v$version.apk" },
                 downloadUrl = asset.optString("browser_download_url"),
@@ -1138,7 +1357,7 @@ class MainActivity : ComponentActivity() {
             waitingInstallPermission = true
             AlertDialog.Builder(this)
                 .setTitle("需要允许安装更新")
-                .setMessage("请在系统设置里允许「Bodle 配音」安装未知应用，返回后会自动继续下载更新。")
+                .setMessage("请在系统设置里允许「X配音」安装未知应用，返回后会自动继续下载更新。")
                 .setPositiveButton("去设置") { _, _ ->
                     try {
                         startActivity(
@@ -1492,7 +1711,7 @@ class MainActivity : ComponentActivity() {
         }
         val chunks = splitText(text)
         val steps = qualitySteps
-        val speed = listOf(0.9f, 1.0f, 1.1f, 1.2f)[speedIndex]
+        val speed = this.speed
 
         generating = true
         generateBtn.isEnabled = false
@@ -1588,10 +1807,10 @@ class MainActivity : ComponentActivity() {
         }
         executor.execute {
             try {
-                val name = "Bodle配音-" +
+                val name = "X配音-" +
                     SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".mp3"
                 val uri = saveToDownloads(file, name)
-                setStatus("已保存到「下载/Bodle配音/$name」")
+                setStatus("已保存到「下载/X配音/$name」")
                 if (shareAfter && uri != null) {
                     val intent = Intent(Intent.ACTION_SEND).apply {
                         type = "audio/mpeg"
@@ -1613,7 +1832,7 @@ class MainActivity : ComponentActivity() {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
                 put(MediaStore.Downloads.MIME_TYPE, mime)
-                put(MediaStore.Downloads.RELATIVE_PATH, "Download/Bodle配音")
+                put(MediaStore.Downloads.RELATIVE_PATH, "Download/X配音")
             }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("无法创建文件")
@@ -1625,7 +1844,7 @@ class MainActivity : ComponentActivity() {
         @Suppress("DEPRECATION")
         val dir = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            "Bodle配音"
+            "X配音"
         )
         dir.mkdirs()
         val dest = File(dir, name)
@@ -1796,7 +2015,7 @@ class MainActivity : ComponentActivity() {
                 val cache = douyinCacheFile(video, statusView)
                 val name = safeFileName(video.title) + ".mp4"
                 saveToDownloads(cache, name, "video/mp4")
-                runOnUiThread { statusView.text = "无水印视频已保存到「下载/Bodle配音/$name」" }
+                runOnUiThread { statusView.text = "无水印视频已保存到「下载/X配音/$name」" }
             } catch (e: Exception) {
                 runOnUiThread { statusView.text = "下载失败：${e.message}" }
             } finally { douyinBusy = false }
@@ -1815,7 +2034,7 @@ class MainActivity : ComponentActivity() {
                 Douyin.extractAudioM4a(cache, m4a)
                 val name = safeFileName(video.title) + ".m4a"
                 saveToDownloads(m4a, name, "audio/mp4")
-                runOnUiThread { statusView.text = "语音已保存到「下载/Bodle配音/$name」" }
+                runOnUiThread { statusView.text = "语音已保存到「下载/X配音/$name」" }
             } catch (e: Exception) {
                 runOnUiThread { statusView.text = "下载语音失败：${e.message}" }
             } finally { douyinBusy = false }

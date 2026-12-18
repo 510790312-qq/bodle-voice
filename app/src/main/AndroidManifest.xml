@@ -13,7 +13,7 @@
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="Bodle 配音"
+        android:label="X配音"
         android:supportsRtl="true"
         android:theme="@style/Theme.BodleVoice">
         <activity
