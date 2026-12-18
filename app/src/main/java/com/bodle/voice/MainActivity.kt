@@ -490,8 +490,34 @@ class MainActivity : Activity() {
         val (_, voicesPage) = page()
         voicesPage.addView(label("音色", 30f, bold = true))
         voicesPage.addView(label("选择生成配音时使用的声音", 14f, color = subColor()).apply {
-            setPadding(0, dp(5), 0, dp(18))
+            setPadding(0, dp(5), 0, dp(14))
         })
+        val voiceStatusLabel = label("", 13f, color = subColor()).apply {
+            setPadding(dp(2), dp(10), dp(2), dp(14))
+        }
+        voiceStatus = voiceStatusLabel
+        val addRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        addRow.addView(Button(this).apply {
+            text = "🎙 录音克隆"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(onAccentColor())
+            background = rounded(accentColor(), 24)
+            stateListAnimator = null
+            setOnClickListener { showRecordSheet(voiceStatusLabel) }
+        }, LinearLayout.LayoutParams(0, dp(56), 1f).apply { rightMargin = dp(12) })
+        addRow.addView(Button(this).apply {
+            text = "⬆ 上传文件克隆"
+            textSize = 16f
+            setTextColor(accentColor())
+            background = rounded(
+                Color.argb(28, Color.red(accentColor()), Color.green(accentColor()),
+                    Color.blue(accentColor())), 24, accentColor())
+            stateListAnimator = null
+            setOnClickListener { pickAudioFile() }
+        }, LinearLayout.LayoutParams(0, dp(56), 1f))
+        voicesPage.addView(addRow)
+        voicesPage.addView(voiceStatusLabel)
         allVoices().forEachIndexed { index, voice ->
             val voiceCard = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1647,6 +1673,7 @@ class MainActivity : Activity() {
     private var parseResultMeta: TextView? = null
     private var parseHistoryBox: LinearLayout? = null
     private var parseLinkInput: EditText? = null
+    private var voiceStatus: TextView? = null
     private var douyinBusy = false
 
     private fun allVoices(): List<Voice> {
@@ -1856,11 +1883,15 @@ class MainActivity : Activity() {
 
     private fun showExtractSheet(
         video: DouyinVideo, wav: File, heardText: String, statusView: TextView,
+    ) = showVoiceSheet(video.author, wav, heardText, statusView)
+
+    private fun showVoiceSheet(
+        defaultName: String, wav: File, heardText: String, statusView: TextView,
     ) {
         val green = accentColor()
         val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
         val nameInput = EditText(this).apply {
-            setText(video.author)
+            setText(defaultName)
             hint = "音色名字"
             setSingleLine(true)
             textSize = 16f
@@ -1895,7 +1926,7 @@ class MainActivity : Activity() {
             }
         }, LinearLayout.LayoutParams(dp(58), dp(58)))
         content.addView(label("提取声音克隆", 24f, bold = true).apply { setPadding(0, dp(18), 0, 0) })
-        content.addView(label("已截取视频声音并自动识别出说的话，参考文字可修改；请确认你有权使用这个声音。",
+        content.addView(label("已自动识别出说的话，参考文字可修改；请确认你有权使用这个声音。",
             14f, color = subColor()).apply { setPadding(0, dp(8), 0, 0) })
         content.addView(label("音色名字", 13f, color = subColor()).apply { setPadding(0, dp(18), 0, dp(8)) })
         content.addView(nameInput, LinearLayout.LayoutParams(-1, -2))
@@ -1910,7 +1941,7 @@ class MainActivity : Activity() {
             background = rounded(green, 28)
             stateListAnimator = null
             setOnClickListener {
-                val name = nameInput.text.toString().trim().ifBlank { video.author }
+                val name = nameInput.text.toString().trim().ifBlank { defaultName }
                 val refText = textInput.text.toString().trim()
                 if (refText.isEmpty()) {
                     toast("请填写视频里说的话，克隆才像")
@@ -1961,6 +1992,221 @@ class MainActivity : Activity() {
             }
         }
         dialog.show()
+    }
+
+
+    // ------------------------------------------------------ 录音 / 上传克隆
+    private var recording = false
+    private var recordThread: Thread? = null
+    private var recordStartMs = 0L
+
+    private fun showRecordSheet(statusView: TextView) {
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 41)
+            toast("请先允许录音权限，再点一次录音克隆")
+            return
+        }
+        val green = accentColor()
+        val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(sheetBg, 28, strokeColor())
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+        }
+        content.addView(label("🎙", 24f, color = green).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(36, Color.red(green), Color.green(green), Color.blue(green)))
+                setStroke(dp(2), green)
+            }
+        }, LinearLayout.LayoutParams(dp(58), dp(58)))
+        content.addView(label("录音克隆", 24f, bold = true).apply { setPadding(0, dp(18), 0, 0) })
+        content.addView(label(
+            "在安静环境朗读下面这段话，录 6~12 秒效果最好：\n\n" +
+                "“今天天气不错，我准备出门走走，顺便买杯咖啡。最近工作有点忙，但生活还是要慢慢过。”",
+            15f, color = subColor()).apply { setPadding(0, dp(10), 0, 0) })
+        val timer = label("00:00", 30f, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(18), 0, 0)
+        }
+        content.addView(timer)
+        lateinit var dialog: android.app.Dialog
+        val recordBtn = Button(this).apply {
+            text = "开始录音"
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(onAccentColor())
+            background = rounded(green, 28)
+            stateListAnimator = null
+        }
+        val handler = android.os.Handler(mainLooper)
+        val tick = object : Runnable {
+            override fun run() {
+                if (!recording) return
+                val sec = ((System.currentTimeMillis() - recordStartMs) / 1000).toInt()
+                timer.text = String.format("%02d:%02d", sec / 60, sec % 60)
+                if (sec >= 15) recordBtn.performClick()
+                else handler.postDelayed(this, 250)
+            }
+        }
+        recordBtn.setOnClickListener {
+            if (!recording) {
+                recording = true
+                recordStartMs = System.currentTimeMillis()
+                recordBtn.text = "停止录音"
+                recordBtn.background = rounded(Color.parseColor("#FF6B6B"), 28)
+                handler.post(tick)
+                recordThread = Thread { recordToWav(statusView, dialog) }.apply { start() }
+            } else {
+                recording = false
+                recordBtn.text = "处理中…"
+                recordBtn.isEnabled = false
+            }
+        }
+        content.addView(recordBtn, LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(18) })
+        content.addView(Button(this).apply {
+            text = "取消"
+            textSize = 16f
+            setTextColor(textColor())
+            background = rounded(
+                if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
+                28, strokeColor())
+            stateListAnimator = null
+            setOnClickListener { recording = false; dialog.dismiss() }
+        }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(12) })
+        dialog = android.app.Dialog(this).apply {
+            setContentView(content)
+            setOnDismissListener { recording = false }
+            window?.apply {
+                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                setGravity(Gravity.BOTTOM)
+                setLayout(
+                    (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                )
+                attributes = attributes.apply { y = dp(18) }
+                setDimAmount(0.72f)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun recordToWav(statusView: TextView, dialog: android.app.Dialog) {
+        val sampleRate = 24000
+        val minBuf = android.media.AudioRecord.getMinBufferSize(
+            sampleRate, android.media.AudioFormat.CHANNEL_IN_MONO,
+            android.media.AudioFormat.ENCODING_PCM_16BIT)
+        val recorder = android.media.AudioRecord(
+            android.media.MediaRecorder.AudioSource.MIC, sampleRate,
+            android.media.AudioFormat.CHANNEL_IN_MONO,
+            android.media.AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, sampleRate))
+        val samples = mutableListOf<Float>()
+        try {
+            recorder.startRecording()
+            val buf = ShortArray(2400)
+            while (recording && samples.size < sampleRate * 15) {
+                val n = recorder.read(buf, 0, buf.size)
+                if (n > 0) for (i in 0 until n) samples.add(buf[i] / 32768f)
+            }
+        } catch (e: Exception) {
+            runOnUiThread { toast("录音失败：${e.message}") }
+        } finally {
+            try { recorder.stop() } catch (e: Exception) { /* ignore */ }
+            recorder.release()
+        }
+        if (samples.size < sampleRate * 3) {
+            runOnUiThread {
+                if (dialog.isShowing) dialog.dismiss()
+                toast("录音太短，至少录 3 秒")
+            }
+            return
+        }
+        // trim silence + normalize like extracted references
+        val win = 2400
+        fun rms(from: Int): Double {
+            var acc = 0.0; var n = 0
+            for (i in from until minOf(from + win, samples.size)) { acc += samples[i] * samples[i]; n++ }
+            return if (n == 0) 0.0 else kotlin.math.sqrt(acc / n)
+        }
+        var start = 0
+        while (start + win < samples.size && rms(start) < 0.015) start += win
+        var end = minOf(samples.size, start + sampleRate * 19 / 2)
+        while (end - win > start + sampleRate * 3 && rms(end - win) < 0.01) end -= win
+        val segment = samples.subList(start, end).toMutableList()
+        val peak = segment.maxOf { kotlin.math.abs(it) }.coerceAtLeast(0.001f)
+        val gain = (0.95f / peak).coerceAtMost(4f)
+        for (i in segment.indices) segment[i] = (segment[i] * gain).coerceIn(-1f, 1f)
+        val dir = File(filesDir, "voices").apply { mkdirs() }
+        val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
+        writePcmWav(wav, segment)
+        runOnUiThread {
+            if (dialog.isShowing) dialog.dismiss()
+            statusView.text = "录音完成，正在识别说的话…"
+        }
+        val heard = try {
+            Asr.transcribeWav(this, wav) { pct ->
+                runOnUiThread { statusView.text = "正在下载语音识别模型 $pct%（只下一次）…" }
+            }
+        } catch (e: Exception) { "" }
+        runOnUiThread {
+            statusView.text = "确认名字和参考文字后添加音色。"
+            showVoiceSheet("我的录音", wav, heard, statusView)
+        }
+    }
+
+    private fun writePcmWav(dest: File, samples: List<Float>) {
+        val dataSize = samples.size * 2
+        val buf = java.nio.ByteBuffer.allocate(44 + dataSize)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        buf.put("RIFF".toByteArray(Charsets.US_ASCII)); buf.putInt(36 + dataSize)
+        buf.put("WAVE".toByteArray(Charsets.US_ASCII)); buf.put("fmt ".toByteArray(Charsets.US_ASCII))
+        buf.putInt(16); buf.putShort(1); buf.putShort(1)
+        buf.putInt(24000); buf.putInt(24000 * 2); buf.putShort(2); buf.putShort(16)
+        buf.put("data".toByteArray(Charsets.US_ASCII)); buf.putInt(dataSize)
+        for (s in samples) buf.putShort((s.coerceIn(-1f, 1f) * 32767).toInt().toShort())
+        dest.writeBytes(buf.array())
+    }
+
+    private fun pickAudioFile() {
+        val intent = android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(android.content.Intent.CATEGORY_OPENABLE)
+            type = "audio/*"
+        }
+        startActivityForResult(intent, 42)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 42 || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        val statusView = voiceStatus ?: return
+        statusView.text = "正在处理上传的音频…"
+        Thread {
+            try {
+                val src = File(cacheDir, "upload-${System.currentTimeMillis()}")
+                contentResolver.openInputStream(uri)?.use { input ->
+                    src.outputStream().use { input.copyTo(it) }
+                } ?: throw IllegalStateException("打不开这个文件")
+                val dir = File(filesDir, "voices").apply { mkdirs() }
+                val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
+                Douyin.extractReferenceWav(src, wav)
+                src.delete()
+                runOnUiThread { statusView.text = "正在识别音频里说的话…" }
+                val heard = try {
+                    Asr.transcribeWav(this, wav) { pct ->
+                        runOnUiThread { statusView.text = "正在下载语音识别模型 $pct%（只下一次）…" }
+                    }
+                } catch (e: Exception) { "" }
+                runOnUiThread {
+                    statusView.text = "确认名字和参考文字后添加音色。"
+                    showVoiceSheet("上传音色", wav, heard, statusView)
+                }
+            } catch (e: Exception) {
+                runOnUiThread { statusView.text = "处理失败：${e.message}，换个 mp3/m4a/wav 文件试试" }
+            }
+        }.start()
     }
 
     private fun deleteCustomVoice(voice: Voice) {
