@@ -813,7 +813,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             updateStyle(darkMode, liquidGlass, glassTransparency)
-            setPadding(dp(7), dp(7), dp(7), dp(7))
+            setPadding(dp(6), dp(6), dp(6), dp(6))
             elevation = dp(26).toFloat()
             if (Build.VERSION.SDK_INT >= 28) {
                 outlineAmbientShadowColor = Color.argb(140, 0, 0, 0)
@@ -823,13 +823,13 @@ class MainActivity : Activity() {
         val navData = listOf("⌂" to "配音", "♪" to "音色", "⬇" to "解析", "⚙" to "设置")
         navData.forEachIndexed { index, (icon, title) ->
             val item = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
+                orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
-                setPadding(dp(4), dp(3), dp(4), dp(3))
+                setPadding(dp(2), dp(3), dp(2), dp(3))
                 setOnClickListener { showPage(index) }
             }
-            item.addView(label(icon, 18f).apply { gravity = Gravity.CENTER; includeFontPadding = false })
-            item.addView(label(title, 11f).apply { gravity = Gravity.CENTER; includeFontPadding = false; setPadding(0, dp(2), 0, 0) })
+            item.addView(label(icon, 17f).apply { gravity = Gravity.CENTER; includeFontPadding = false })
+            item.addView(label(title, 13f).apply { gravity = Gravity.CENTER; includeFontPadding = false; setPadding(dp(4), 0, 0, 0) })
             navItems.add(item)
             bottomNav.addView(item, LinearLayout.LayoutParams(0, -1, 1f).apply {
                 if (index > 0) leftMargin = dp(4)
@@ -886,9 +886,9 @@ class MainActivity : Activity() {
         }
         bottomNav.setOnTouchListener(navTouchListener)
         navItems.forEach { it.setOnTouchListener(navTouchListener) }
-        root.addView(bottomNav, FrameLayout.LayoutParams(-1, dp(64)).apply {
+        root.addView(bottomNav, FrameLayout.LayoutParams(-1, dp(68)).apply {
             gravity = Gravity.BOTTOM
-            leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(18)
+            leftMargin = dp(28); rightMargin = dp(28); bottomMargin = dp(20)
         })
 
         setContentView(root)

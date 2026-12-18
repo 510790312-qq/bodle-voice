@@ -95,11 +95,50 @@ object Douyin {
         } else {
             "https://www.iesdouyin.com/share/video/$id/"
         }
-        val (_, html) = get(sharePage)
-        val router = Regex("""window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>""", RegexOption.DOT_MATCHES_ALL)
-            .find(html)?.groupValues?.get(1)
-            ?: throw IllegalStateException("解析失败，抖音页面结构可能变了")
-        val root = JSONObject(router)
+        var html = ""
+        var router: String? = null
+        // The share page sometimes returns a verify/empty page on the
+        // first hit (VPN/region dependent); retry and also try the
+        // redirect-chain body before giving up.
+        val shareUrls = listOf(
+            sharePage,
+            sharePage.replace("www.iesdouyin.com", "m.douyin.com"),
+            "$sharePage?share_version=400700&from_ssr=1&app=aweme",
+            sharePage,
+        )
+        for (attempt in shareUrls.indices) {
+            html = try { get(shareUrls[attempt]).second } catch (e: Exception) { "" }
+            router = Regex("""window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>""", RegexOption.DOT_MATCHES_ALL)
+                .find(html)?.groupValues?.get(1)
+            if (router != null) break
+            if (body.contains("_ROUTER_DATA")) {
+                router = Regex("""window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>""", RegexOption.DOT_MATCHES_ALL)
+                    .find(body)?.groupValues?.get(1)
+                if (router != null) { html = body; break }
+            }
+            Thread.sleep(800)
+        }
+        if (router == null) {
+            // Last resort: pull fields straight out of the page HTML.
+            fun unescape(s: String) = s.replace("\\u0026", "&").replace("\\/", "/")
+            val playRaw = Regex(""""play_addr"\s*:\s*\{[^}]*"url_list"\s*:\s*\[\s*"([^"]+)"""")
+                .find(html)?.groupValues?.get(1)
+            if (!playRaw.isNullOrEmpty()) {
+                val desc = Regex(""""desc"\s*:\s*"([^"]*)"""").find(html)?.groupValues?.get(1).orEmpty()
+                val nick = Regex(""""nickname"\s*:\s*"([^"]*)"""").find(html)?.groupValues?.get(1).orEmpty()
+                return DouyinVideo(
+                    id = id,
+                    title = desc.ifBlank { "抖音视频 $id" },
+                    author = nick.ifBlank { "抖音作者" },
+                    durationMs = 0L,
+                    playUrl = unescape(playRaw).replace("playwm", "play"),
+                    coverUrl = null,
+                    descClean = desc.replace(Regex("""#[^#\s]+"""), "").trim(),
+                )
+            }
+            throw IllegalStateException("解析失败，抖音返回了验证页，关掉 VPN 或换个网络再试")
+        }
+        val root = JSONObject(router!!)
         val loader = root.optJSONObject("loaderData")
             ?: throw IllegalStateException("解析失败，没有视频数据")
         var item: JSONObject? = null
