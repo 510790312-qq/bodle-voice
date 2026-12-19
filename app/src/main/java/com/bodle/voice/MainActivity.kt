@@ -19,6 +19,8 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.animation.OvershootInterpolator
 import android.view.View
 import android.view.WindowManager
 import android.widget.ArrayAdapter
@@ -149,12 +151,19 @@ class MainActivity : ComponentActivity() {
         dockAlphaState.floatValue = alphaFromTransparency(glassTransparency)
         liquidGlassState.value = liquidGlass
         autoCheckUpdate = p.getBoolean("auto_check_update", true)
+        // Cold start restores the last selected voice / generation mode from
+        // prefs; a saved instance state (recreate) takes priority below.
+        // Clamp the index in case the saved voice has since been deleted.
+        selectedVoiceIndex = p.getInt("selected_voice", 0)
+            .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
+        qualitySteps = if (p.getInt("quality_steps", 8) == 4) 4 else 8
         if (savedInstanceState != null) {
             restoredInput = savedInstanceState.getString("input")
             restoredStatus = savedInstanceState.getString("status")
             restoredLastFile = savedInstanceState.getString("last_file")
-            selectedVoiceIndex = savedInstanceState.getInt("voice", prefs().getInt("selected_voice", 0))
-            qualitySteps = savedInstanceState.getInt("steps", 8)
+            selectedVoiceIndex = savedInstanceState.getInt("voice", selectedVoiceIndex)
+                .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
+            qualitySteps = if (savedInstanceState.getInt("steps", qualitySteps) == 4) 4 else 8
             restoredSpeed = savedInstanceState.getFloat("speed", 1.0f)
             speed = restoredSpeed ?: 1.0f
             currentPage = savedInstanceState.getInt("page", 2)
@@ -170,7 +179,10 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         if (::input.isInitialized) outState.putString("input", input.text.toString())
-        if (::status.isInitialized) outState.putString("status", status.text.toString())
+        // Recreate (e.g. theme switch) shuts the executor down in onDestroy,
+        // so a "正在生成…" status would lie after restore; say it was cut off.
+        if (generating) outState.putString("status", "生成已中断，请重新生成。")
+        else if (::status.isInitialized) outState.putString("status", status.text.toString())
         outState.putString("last_file", lastFile?.absolutePath)
         outState.putInt("voice", selectedVoiceIndex)
         outState.putInt("steps", qualitySteps)
@@ -290,53 +302,105 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Two-option slider (SeekBar max=1) with left/right labels.
-     * onSelect fires as the thumb settles on a step; onSettled fires when
-     * the finger lifts (used for dark mode, which recreates the activity).
+     * Sliding capsule toggle: pill thumb slides between two labels.
+     * Tap a side or drag/swipe the capsule; onSelect fires when the pill
+     * settles on a (possibly new) side, onSettled after every gesture
+     * (used for dark mode, which recreates the activity).
      */
-    private fun twoStepSlider(
+    private fun capsuleToggle(
         left: String, right: String, selected: Int,
         onSelect: (Int) -> Unit, onSettled: ((Int) -> Unit)? = null,
-    ): LinearLayout {
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(if (darkMode) Color.parseColor("#232327") else Color.parseColor("#E9E9EF"), 24, strokeColor())
-            setPadding(dp(16), dp(10), dp(16), dp(8))
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(14) }
+    ): FrameLayout {
+        var current = selected.coerceIn(0, 1)
+        val track = FrameLayout(this).apply {
+            background = rounded(
+                if (darkMode) Color.parseColor("#232327") else Color.parseColor("#E9E9EF"),
+                26, strokeColor())
+            layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply {
+                topMargin = dp(8); bottomMargin = dp(14)
+            }
+            isClickable = true
         }
-        val leftLabel = label(left, 15f)
-        val rightLabel = label(right, 15f).apply { gravity = Gravity.END }
+        val pill = View(this).apply {
+            background = rounded(accentColor(), 22)
+            elevation = dp(2).toFloat()
+        }
+        track.addView(pill, FrameLayout.LayoutParams(0, dp(44)).apply {
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            leftMargin = dp(4)
+        })
+        val leftLabel = label(left, 15f).apply { gravity = Gravity.CENTER }
+        val rightLabel = label(right, 15f).apply { gravity = Gravity.CENTER }
+        val labelRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        labelRow.addView(leftLabel, LinearLayout.LayoutParams(0, -1, 1f))
+        labelRow.addView(rightLabel, LinearLayout.LayoutParams(0, -1, 1f))
+        track.addView(labelRow, FrameLayout.LayoutParams(-1, -1))
+
+        fun pillTravel(): Float = (track.width - dp(8)) / 2f
         fun refreshLabels(sel: Int) {
-            leftLabel.setTextColor(if (sel == 0) textColor() else subColor())
+            leftLabel.setTextColor(if (sel == 0) onAccentColor() else subColor())
             leftLabel.typeface = if (sel == 0) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-            rightLabel.setTextColor(if (sel == 1) textColor() else subColor())
+            rightLabel.setTextColor(if (sel == 1) onAccentColor() else subColor())
             rightLabel.typeface = if (sel == 1) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         }
-        val labelRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        labelRow.addView(leftLabel, LinearLayout.LayoutParams(0, -2, 1f))
-        labelRow.addView(rightLabel, LinearLayout.LayoutParams(0, -2, 1f))
-        container.addView(labelRow)
-        refreshLabels(selected)
-        container.addView(SeekBar(this).apply {
-            max = 1
-            progress = selected.coerceIn(0, 1)
-            progressTintList = android.content.res.ColorStateList.valueOf(accentColor())
-            thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
-                    refreshLabels(value)
-                    if (fromUser) onSelect(value)
+        fun settle(index: Int, animate: Boolean = true) {
+            val changed = index != current
+            current = index
+            refreshLabels(index)
+            val target = index * pillTravel()
+            if (animate && track.width > 0) {
+                pill.animate().translationX(target).setDuration(240)
+                    .setInterpolator(OvershootInterpolator(1.2f)).start()
+            } else {
+                pill.translationX = target
+            }
+            if (changed) onSelect(index)
+            onSettled?.invoke(index)
+        }
+        refreshLabels(current)
+        track.addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
+            val w = r - l
+            if (w > 0) {
+                val lp = pill.layoutParams as FrameLayout.LayoutParams
+                lp.width = (w - dp(8)) / 2
+                pill.layoutParams = lp
+                pill.translationX = current * pillTravel()
+            }
+        }
+        var downX = 0f
+        var startTx = 0f
+        var dragging = false
+        track.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.x; startTx = pill.translationX; dragging = false
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
                 }
-                override fun onStartTrackingTouch(bar: SeekBar?) {}
-                override fun onStopTrackingTouch(bar: SeekBar?) {
-                    val value = bar?.progress ?: selected
-                    bar?.progress = value
-                    refreshLabels(value)
-                    onSettled?.invoke(value)
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.x - downX
+                    if (kotlin.math.abs(dx) > dp(6)) dragging = true
+                    if (dragging) {
+                        pill.animate().cancel()
+                        pill.translationX = (startTx + dx).coerceIn(0f, pillTravel())
+                        refreshLabels(if (pill.translationX > pillTravel() / 2f) 1 else 0)
+                    }
+                    true
                 }
-            })
-        }, LinearLayout.LayoutParams(-1, -2))
-        return container
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    val index = if (dragging) {
+                        if (pill.translationX > pillTravel() / 2f) 1 else 0
+                    } else {
+                        if (e.x > v.width / 2f) 1 else 0
+                    }
+                    settle(index)
+                    true
+                }
+                else -> false
+            }
+        }
+        return track
     }
 
     private fun divider(): View = View(this).apply {
@@ -423,12 +487,25 @@ class MainActivity : ComponentActivity() {
         ordered.forEach { container.addView(it) }
     }
 
-    private fun togglePinned(voiceName: String, pinLabel: TextView) {
+    /** Pin badge: colorless when unpinned, theme color when pinned. */
+    private fun stylePinBadge(badge: TextView, pinned: Boolean) {
+        badge.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            if (pinned) setColor(accentColor())
+            else {
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(1), strokeColor())
+            }
+        }
+        badge.setTextColor(if (pinned) onAccentColor() else subColor())
+    }
+
+    private fun togglePinned(voiceName: String, pinBadge: TextView) {
         val pinned = pinnedNames().toMutableSet()
         val added = if (voiceName in pinned) { pinned.remove(voiceName); false }
             else { pinned.add(voiceName); true }
         prefs().edit().putStringSet("pinned_voices", pinned).apply()
-        pinLabel.alpha = if (added) 1f else 0.35f
+        stylePinBadge(pinBadge, added)
         reorderVoiceCards()
         toast(if (added) "已置顶音色：$voiceName" else "已取消置顶：$voiceName")
     }
@@ -522,7 +599,12 @@ class MainActivity : ComponentActivity() {
         val homeIndices = homeVoiceIndices()
         // Keep the highlighted home voice and the voice actually used in sync:
         // if favorites hide the current selection, fall back to the first shown.
-        if (selectedVoiceIndex !in homeIndices) selectedVoiceIndex = homeIndices.first()
+        // Persist the fallback too, so a cold start restores the same voice
+        // that is highlighted here (and whose saved speed is loaded below).
+        if (selectedVoiceIndex !in homeIndices) {
+            selectedVoiceIndex = homeIndices.first()
+            prefs().edit().putInt("selected_voice", selectedVoiceIndex).apply()
+        }
         optionCard.addView(label(
             if (homeIndices.size == allVoices().size) "音色" else "音色（收藏）", 16f, bold = true))
         voiceSegmented = segmented(
@@ -531,8 +613,9 @@ class MainActivity : ComponentActivity() {
         ) { selectVoice(homeIndices[it]) }
         optionCard.addView(voiceSegmented)
         optionCard.addView(label("生成模式", 16f, bold = true))
-        optionCard.addView(twoStepSlider("快速", "高质量", if (qualitySteps == 4) 0 else 1, { index ->
+        optionCard.addView(capsuleToggle("快速", "高质量", if (qualitySteps == 4) 0 else 1, { index ->
             qualitySteps = if (index == 0) 4 else 8
+            prefs().edit().putInt("quality_steps", qualitySteps).apply()
         }))
         val speedTitleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -720,14 +803,19 @@ class MainActivity : ComponentActivity() {
                 setOnClickListener { toggleFavorite(voice) }
             })
             val isPinned = voice.name in pinnedNames()
-            voiceCard.addView(label("📌", 18f).apply {
-                alpha = if (isPinned) 1f else 0.35f
-                setPadding(dp(10), dp(8), dp(2), dp(8))
+            voiceCard.addView(label("↑", 17f, bold = true).apply {
+                gravity = Gravity.CENTER
+                stylePinBadge(this, isPinned)
                 setOnClickListener { togglePinned(voice.name, this) }
+            }, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                leftMargin = dp(10); rightMargin = dp(2)
             })
             if (voice.assetPath.startsWith("/")) {
-                voiceCard.addView(label("删除", 14f, color = Color.parseColor("#FF6B6B")).apply {
-                    setPadding(dp(14), dp(8), dp(2), dp(8))
+                voiceCard.addView(label("✕", 19f, bold = true,
+                    color = Color.parseColor("#FF6B6B")).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(dp(12), dp(8), dp(4), dp(8))
+                    contentDescription = "删除音色"
                     setOnClickListener { deleteCustomVoice(voice) }
                 })
             }
@@ -906,7 +994,7 @@ class MainActivity : ComponentActivity() {
 
         val appearance = card()
         appearance.addView(label("模式", 17f))
-        appearance.addView(twoStepSlider("浅色模式", "深色模式", if (darkMode) 1 else 0,
+        appearance.addView(capsuleToggle("浅色模式", "深色模式", if (darkMode) 1 else 0,
             onSelect = { /* wait for the finger to lift before recreating */ },
             onSettled = { index ->
                 val newDark = index == 1
@@ -961,7 +1049,7 @@ class MainActivity : ComponentActivity() {
         }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
 
         appearance.addView(label("玻璃质感", 17f))
-        appearance.addView(twoStepSlider("液态玻璃", "毛玻璃", if (liquidGlass) 0 else 1, { index ->
+        appearance.addView(capsuleToggle("液态玻璃", "毛玻璃", if (liquidGlass) 0 else 1, { index ->
             liquidGlass = index == 0
             liquidGlassState.value = liquidGlass
             prefs().edit().putBoolean("liquid_glass", liquidGlass).apply()
@@ -1075,7 +1163,7 @@ class MainActivity : ComponentActivity() {
                         surfaceContainer = ComposeColor(cardColor()),
                         isBlurEnabled = liquidGlassState.value,
                         containerAlpha = dockAlphaState.floatValue,
-                        isGaussianBlurEnabled = false,
+                        isGaussianBlurEnabled = true,
                     ) {
                         navData.forEachIndexed { i, (icon, title) ->
                             FloatingBottomBarItem(
@@ -1712,6 +1800,9 @@ class MainActivity : ComponentActivity() {
         val chunks = splitText(text)
         val steps = qualitySteps
         val speed = this.speed
+        // Snapshot the voice now too: switching voices while generation is
+        // queued/running must not change what this run uses.
+        val voice = allVoices()[selectedVoiceIndex.coerceIn(0, allVoices().size - 1)]
 
         generating = true
         generateBtn.isEnabled = false
@@ -1723,7 +1814,6 @@ class MainActivity : ComponentActivity() {
             val started = System.currentTimeMillis()
             try {
                 val engine = ensureEngine()
-                val voice = allVoices()[selectedVoiceIndex.coerceIn(0, allVoices().size - 1)]
                 val ref = readReferenceWav(voice.assetPath)
                 val all = ArrayList<Float>()
                 var sampleRate = engine.sampleRate()
@@ -2438,16 +2528,23 @@ class MainActivity : ComponentActivity() {
                     prefs().edit().putString("custom_voices", kept.toString()).apply()
                     File(voice.assetPath).delete()
                     referenceCache.remove(voice.assetPath)
-                    // Drop the favorite entry too, unless another voice shares the name.
+                    // Drop the favorite/pinned entries and saved speed too,
+                    // unless another voice shares the name.
                     if (allVoices().none { it.name == voice.name }) {
                         val favs = favoriteNames().toMutableSet()
-                        if (favs.remove(voice.name)) {
-                            prefs().edit().putStringSet("favorite_voices", favs).apply()
-                        }
+                        val pinned = pinnedNames().toMutableSet()
+                        val editor = prefs().edit()
+                        if (favs.remove(voice.name)) editor.putStringSet("favorite_voices", favs)
+                        if (pinned.remove(voice.name)) editor.putStringSet("pinned_voices", pinned)
+                        editor.remove("voice_speed_${voice.name}")
+                        editor.apply()
                     }
                     // Indices after the deleted voice shift down by one.
                     if (deletedIndex >= 0 && selectedVoiceIndex > deletedIndex) selectedVoiceIndex--
                     if (selectedVoiceIndex >= allVoices().size) selectedVoiceIndex = 0
+                    // Keep the persisted selection in step with the shift, so
+                    // a cold start doesn't restore a stale index.
+                    prefs().edit().putInt("selected_voice", selectedVoiceIndex).apply()
                     toast("已删除音色：${voice.name}")
                     recreate()
                 } catch (e: Exception) {
