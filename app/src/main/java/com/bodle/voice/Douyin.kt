@@ -20,6 +20,7 @@ data class DouyinVideo(
     val playUrl: String, // no-watermark
     val coverUrl: String?,
     val descClean: String = "",
+    val avatarUrl: String? = null,
 )
 
 object Douyin {
@@ -133,6 +134,8 @@ object Douyin {
                     durationMs = 0L,
                     playUrl = unescape(playRaw).replace("playwm", "play"),
                     coverUrl = null,
+                    avatarUrl = Regex(""""avatar_(?:medium|thumb|large)"\s*:\s*\{[^}]*"url_list"\s*:\s*\[\s*"([^"]+)"""")
+                        .find(html)?.groupValues?.get(1)?.let { unescape(it) },
                     descClean = desc.replace(Regex("""#[^#\s]+"""), "").trim(),
                 )
             }
@@ -157,6 +160,12 @@ object Douyin {
         if (rawUrl.isEmpty()) throw IllegalStateException("没有拿到播放地址")
         val playUrl = rawUrl.replace("playwm", "play")
         val cover = videoObj.optJSONObject("cover")?.optJSONArray("url_list")?.optString(0)
+        val authorObj = video.optJSONObject("author")
+        val avatar = listOf("avatar_medium", "avatar_thumb", "avatar_large")
+            .firstNotNullOfOrNull { key ->
+                authorObj?.optJSONObject(key)?.optJSONArray("url_list")
+                    ?.optString(0)?.takeIf { it.isNotEmpty() }
+            }
         return DouyinVideo(
             id = id,
             title = video.optString("desc").ifBlank { "抖音视频 $id" },
@@ -164,6 +173,7 @@ object Douyin {
             durationMs = videoObj.optLong("duration", 0L),
             playUrl = playUrl,
             coverUrl = cover,
+            avatarUrl = avatar,
             descClean = video.optString("desc")
                 .replace(Regex("""#[^#\s]+"""), "")
                 .replace(Regex("""\s+"""), " ")

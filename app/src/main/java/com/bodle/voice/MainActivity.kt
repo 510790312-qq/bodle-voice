@@ -124,7 +124,6 @@ class MainActivity : ComponentActivity() {
     private var emotionPreset = 0
     private val emotionNames = listOf(
         "平静", "开心", "兴奋", "笑声", "害羞", "诱惑", "难过", "生气", "偷摸", "低语", "休息")
-    private var emotionValueLabel: TextView? = null
     private var speed = 1.0f
     private var restoredSpeed: Float? = null
     private var darkMode = true
@@ -163,37 +162,6 @@ class MainActivity : ComponentActivity() {
         selectedVoiceIndex = p.getInt("selected_voice", 0)
             .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
         qualitySteps = if (p.getInt("quality_steps", 8) == 4) 4 else 8
-        // Migrate saved indices when presets are inserted so the selected
-        // emotion itself (not just its old numeric position) is preserved:
-        // order 1 = pre-1.3.6 (5 presets), order 2 = v1.3.6 (9 presets),
-        // order 3 = v1.3.7 inserts 害羞 after 笑声 (10 presets);
-        // order 4 = v1.3.7 also inserts 诱惑 after 害羞 (11 presets),
-        // shifting 难过/生气/偷摸/低语/休息 to 6-10.
-        emotionPreset = when (p.getInt("emotion_preset_order", 1)) {
-            4 -> p.getInt("emotion_preset", 0).coerceIn(0, 10)
-            3 -> {
-                val old = p.getInt("emotion_preset", 0).coerceIn(0, 9)
-                val migrated = if (old >= 5) old + 1 else old
-                p.edit().putInt("emotion_preset", migrated)
-                    .putInt("emotion_preset_order", 4).apply()
-                migrated
-            }
-            2 -> {
-                val old = p.getInt("emotion_preset", 0).coerceIn(0, 8)
-                val migrated = if (old >= 4) old + 2 else old
-                p.edit().putInt("emotion_preset", migrated)
-                    .putInt("emotion_preset_order", 4).apply()
-                migrated
-            }
-            else -> {
-                val migrated = when (p.getInt("emotion_preset", 0).coerceIn(0, 4)) {
-                    0 -> 0; 1 -> 1; 2 -> 6; 3 -> 7; else -> 8
-                }
-                p.edit().putInt("emotion_preset", migrated)
-                    .putInt("emotion_preset_order", 4).apply()
-                migrated
-            }
-        }
         if (savedInstanceState != null) {
             restoredInput = savedInstanceState.getString("input")
             restoredStatus = savedInstanceState.getString("status")
@@ -201,7 +169,6 @@ class MainActivity : ComponentActivity() {
             selectedVoiceIndex = savedInstanceState.getInt("voice", selectedVoiceIndex)
                 .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
             qualitySteps = if (savedInstanceState.getInt("steps", qualitySteps) == 4) 4 else 8
-            emotionPreset = savedInstanceState.getInt("emotion", emotionPreset).coerceIn(0, 10)
             restoredSpeed = savedInstanceState.getFloat("speed", 1.0f)
             speed = restoredSpeed ?: 1.0f
             currentPage = savedInstanceState.getInt("page", 2)
@@ -224,7 +191,6 @@ class MainActivity : ComponentActivity() {
         outState.putString("last_file", lastFile?.absolutePath)
         outState.putInt("voice", selectedVoiceIndex)
         outState.putInt("steps", qualitySteps)
-        outState.putInt("emotion", emotionPreset)
         outState.putFloat("speed", speed)
         outState.putInt("page", currentPage)
     }
@@ -382,84 +348,44 @@ class MainActivity : ComponentActivity() {
     }
 
 
-    /**
-     * Emotion picker in the unified bottom-sheet template: eleven plain
-     * selectable rows (no capsule / button group), selected row in the
-     * accent colour with a check mark. Tapping a row saves and closes.
-     */
-    private fun showEmotionPicker() {
-        val accent = accentColor()
-        val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(sheetBg, 28, strokeColor())
-            setPadding(dp(24), dp(24), dp(24), dp(20))
-        }
-        content.addView(label("选择情绪", 24f, bold = true))
-        content.addView(label("生成时自动调整语气、语速和声音质感。",
-            14f, color = subColor()).apply { setPadding(0, dp(8), 0, dp(14)) })
-        lateinit var dialog: android.app.Dialog
-        emotionNames.forEachIndexed { index, name ->
-            val selected = index == emotionPreset
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = if (selected) rounded(
-                    Color.argb(32, Color.red(accent), Color.green(accent),
-                        Color.blue(accent)), 20)
-                else null
-                setPadding(dp(16), 0, dp(16), 0)
-                isClickable = true
-                isFocusable = true
-                contentDescription = "情绪：$name"
-                setOnClickListener {
-                    emotionPreset = index
-                    prefs().edit().putInt("emotion_preset", index)
-                        .putInt("emotion_preset_order", 4).apply()
-                    emotionValueLabel?.text = "$name  ›"
-                    dialog.dismiss()
+    /** Voice card avatar: Douyin author photo (circular crop) when the
+     *  custom voice has one saved, otherwise the first-letter default. */
+    private fun voiceAvatarView(voice: Voice): View {
+        val bmp = if (voice.avatarPath.isNotEmpty()) {
+            try {
+                android.graphics.BitmapFactory.decodeFile(voice.avatarPath)
+            } catch (e: Exception) { null }
+        } else null
+        if (bmp != null) {
+            val size = dp(52)
+            val cropped = android.graphics.Bitmap.createBitmap(
+                size, size, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(cropped)
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                shader = android.graphics.BitmapShader(
+                    bmp, android.graphics.Shader.TileMode.CLAMP,
+                    android.graphics.Shader.TileMode.CLAMP).apply {
+                    val scale = maxOf(size.toFloat() / bmp.width, size.toFloat() / bmp.height)
+                    val matrix = android.graphics.Matrix()
+                    matrix.setScale(scale, scale)
+                    matrix.postTranslate(
+                        (size - bmp.width * scale) / 2f,
+                        (size - bmp.height * scale) / 2f)
+                    setLocalMatrix(matrix)
                 }
             }
-            row.addView(label(name, 17f, bold = selected,
-                color = if (selected) accent
-                    else if (darkMode) Color.parseColor("#C9C9CF")
-                    else Color.parseColor("#5A5A63")),
-                LinearLayout.LayoutParams(0, -2, 1f))
-            row.addView(label(if (selected) "✓" else "", 20f,
-                bold = true, color = accent))
-            content.addView(row, LinearLayout.LayoutParams(-1, dp(48)))
-            if (index < emotionNames.lastIndex) {
-                content.addView(View(this).apply {
-                    setBackgroundColor(strokeColor())
-                }, LinearLayout.LayoutParams(-1, dp(1)).apply {
-                    leftMargin = dp(16); rightMargin = dp(16)
-                })
+            canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
+            return android.widget.ImageView(this).apply {
+                setImageBitmap(cropped)
+                contentDescription = "${voice.name}头像"
             }
         }
-        content.addView(Button(this).apply {
-            text = "取消"
-            textSize = 16f
-            setTextColor(textColor())
-            background = rounded(
-                if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
-                28, strokeColor())
-            stateListAnimator = null
-            setOnClickListener { dialog.dismiss() }
-        }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(16) })
-        dialog = android.app.Dialog(this).apply {
-            setContentView(content)
-            window?.apply {
-                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
-                setGravity(Gravity.BOTTOM)
-                setLayout(
-                    (resources.displayMetrics.widthPixels * 0.94f).toInt(),
-                    WindowManager.LayoutParams.WRAP_CONTENT,
-                )
-                attributes = attributes.apply { y = dp(18) }
-                setDimAmount(0.72f)
+        return label(voice.name.take(1), 20f, bold = true, color = Color.WHITE).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL; setColor(accentColor())
             }
         }
-        dialog.show()
     }
 
     private fun divider(): View = View(this).apply {
@@ -627,7 +553,7 @@ class MainActivity : ComponentActivity() {
         inputCard.addView(label("文案", 16f, bold = true))
         input = EditText(this).apply {
             hint = "在这里输入要配音的文字…"
-            setText(restoredInput ?: "大家好，我是 Bodle。这段配音，是用我自己的声音克隆生成的。")
+            setText(restoredInput ?: "[平静]你好。这是我生成的声音。")
             setSelection(text.length)
             minLines = 5
             gravity = Gravity.TOP or Gravity.START
@@ -694,28 +620,6 @@ class MainActivity : ComponentActivity() {
             qualitySteps = if (index == 0) 4 else 8
             prefs().edit().putInt("quality_steps", qualitySteps).apply()
         }))
-        optionCard.addView(label("情绪", 16f, bold = true))
-        val emotionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(innerColor(), 24, strokeColor())
-            setPadding(dp(16), 0, dp(16), 0)
-            layoutParams = LinearLayout.LayoutParams(-1, dp(56)).apply {
-                topMargin = dp(8); bottomMargin = dp(14)
-            }
-            isClickable = true
-            isFocusable = true
-            contentDescription = "选择情绪"
-            setOnClickListener { showEmotionPicker() }
-        }
-        emotionRow.addView(label("当前情绪", 16f),
-            LinearLayout.LayoutParams(0, -2, 1f))
-        emotionValueLabel = label(
-            "${emotionNames[emotionPreset]}  ›", 16f, bold = true,
-            color = if (darkMode) Color.parseColor("#C9C9CF")
-                else Color.parseColor("#5A5A63"))
-        emotionRow.addView(emotionValueLabel)
-        optionCard.addView(emotionRow)
         val speedTitleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -752,7 +656,8 @@ class MainActivity : ComponentActivity() {
         saveSpeedRow.addView(Button(this).apply {
             text = "保存语速"
             textSize = 15f
-            setTextColor(onAccentColor())
+            setTextColor(Color.WHITE)
+            setShadowLayer(3f, 0f, 1f, Color.argb(90, 0, 0, 0))
             background = rounded(accentColor(), 22)
             stateListAnimator = null
             setPadding(dp(20), 0, dp(20), 0)
@@ -882,12 +787,7 @@ class MainActivity : ComponentActivity() {
                 elevation = dp(2).toFloat()
                 setOnClickListener { selectVoice(index); toast("已切换音色：${voice.name}") }
             }
-            voiceCard.addView(label(voice.name.take(1), 20f, bold = true, color = Color.WHITE).apply {
-                gravity = Gravity.CENTER
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL; setColor(accentColor())
-                }
-            }, LinearLayout.LayoutParams(dp(52), dp(52)))
+            voiceCard.addView(voiceAvatarView(voice), LinearLayout.LayoutParams(dp(52), dp(52)))
             val column = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(15), 0, 0, 0)
@@ -1155,6 +1055,19 @@ class MainActivity : ComponentActivity() {
             prefs().edit().putBoolean("liquid_glass", liquidGlass).apply()
         }).apply { (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0 })
         settingsPage.addView(appearance)
+
+        val backupCard = card()
+        backupCard.addView(label("数据备份与迁移", 17f, bold = true))
+        backupCard.addView(settingRow("⬆", "导出音色备份",
+            "自加音色、收藏、置顶、保存语速和设置打包成一个文件") {
+            exportBackup()
+        })
+        backupCard.addView(divider())
+        backupCard.addView(settingRow("⬇", "从备份文件恢复",
+            "合并音色并恢复收藏、置顶、语速和设置") {
+            pickBackupFile()
+        })
+        settingsPage.addView(backupCard)
 
         val updateCard = card()
         updateCard.addView(settingRow("⬇", "检查更新", null, currentVersionName()) {
@@ -2269,8 +2182,7 @@ class MainActivity : ComponentActivity() {
         }
         executor.execute {
             try {
-                val name = "X配音-" +
-                    SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".mp3"
+                val name = scriptFileName()
                 val uri = saveToDownloads(file, name)
                 setStatus("已保存到「下载/X配音/$name」")
                 if (shareAfter && uri != null) {
@@ -2287,6 +2199,21 @@ class MainActivity : ComponentActivity() {
                 toast("保存失败：${e.message}")
             }
         }
+    }
+
+    /** Saved/shared MP3 name comes from the script itself: emotion tags
+     *  stripped, illegal filename characters removed, ~40 chars max. */
+    private fun scriptFileName(): String {
+        val raw = if (::input.isInitialized) input.text.toString() else ""
+        val cleaned = raw
+            .replace(Regex("\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|生气|偷摸|低语|休息|停顿)]"), "")
+            .replace(Regex("[/\\\\:*?\"<>|\\r\\n\\t]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim().trim('.', ' ')
+        val base = cleaned.take(40).trim().trim('.', ' ')
+        return if (base.isEmpty()) {
+            "X配音-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".mp3"
+        } else "$base.mp3"
     }
 
     private fun saveToDownloads(src: File, name: String, mime: String = "audio/mpeg"): Uri? {
@@ -2333,7 +2260,7 @@ class MainActivity : ComponentActivity() {
                 val o = arr.optJSONObject(i) ?: continue
                 val path = o.optString("path")
                 if (path.isNotEmpty() && File(path).exists()) {
-                    custom.add(Voice(o.optString("name"), path, o.optString("text")))
+                    custom.add(Voice(o.optString("name"), path, o.optString("text"), o.optString("avatar")))
                 }
             }
         } catch (e: Exception) { /* ignore */ }
@@ -2514,6 +2441,14 @@ class MainActivity : ComponentActivity() {
                 val dir = File(filesDir, "voices").apply { mkdirs() }
                 val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
                 Douyin.extractReferenceWav(cache, wav)
+                // Save the Douyin author's avatar for the voice card.
+                val avatarFile = video.avatarUrl?.let { url ->
+                    try {
+                        val f = File(dir, "avatar-${System.currentTimeMillis()}.jpg")
+                        Douyin.download(url, f) { _, _ -> }
+                        if (f.length() > 0) f else { f.delete(); null }
+                    } catch (e: Exception) { null }
+                }
                 runOnUiThread { statusView.text = "正在识别视频里说的话（首次需下载识别模型）…" }
                 val heard = try {
                     Asr.transcribeWav(this, wav) { pct ->
@@ -2522,7 +2457,7 @@ class MainActivity : ComponentActivity() {
                 } catch (e: Exception) { "" }
                 runOnUiThread {
                     statusView.text = "声音已提取，确认名字和参考文字后添加。"
-                    showExtractSheet(video, wav, heard, statusView)
+                    showExtractSheet(video, wav, heard, statusView, avatarFile)
                 }
             } catch (e: Exception) {
                 runOnUiThread { statusView.text = "提取失败：${e.message}" }
@@ -2532,10 +2467,12 @@ class MainActivity : ComponentActivity() {
 
     private fun showExtractSheet(
         video: DouyinVideo, wav: File, heardText: String, statusView: TextView,
-    ) = showVoiceSheet(video.author, wav, heardText, statusView)
+        avatarFile: File? = null,
+    ) = showVoiceSheet(video.author, wav, heardText, statusView, avatarFile)
 
     private fun showVoiceSheet(
         defaultName: String, wav: File, heardText: String, statusView: TextView,
+        avatarFile: File? = null,
     ) {
         val green = accentColor()
         val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
@@ -2604,6 +2541,7 @@ class MainActivity : ComponentActivity() {
                     put("name", name)
                     put("path", wav.absolutePath)
                     put("text", refText)
+                    if (avatarFile != null) put("avatar", avatarFile.absolutePath)
                 })
                 // New voice becomes the selected one right away.
                 val newIndex = VOICES.size + arr.length() - 1
@@ -2625,7 +2563,7 @@ class MainActivity : ComponentActivity() {
                 if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
                 28, strokeColor())
             stateListAnimator = null
-            setOnClickListener { dialog.dismiss(); wav.delete() }
+            setOnClickListener { dialog.dismiss(); wav.delete(); avatarFile?.delete() }
         }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(12) })
         dialog = android.app.Dialog(this).apply {
             setContentView(content)
@@ -2828,8 +2766,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != 42 || resultCode != RESULT_OK) return
+        if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
+        when (requestCode) {
+            43 -> { writeBackup(uri); return }
+            44 -> { confirmRestoreBackup(uri); return }
+            42 -> Unit
+            else -> return
+        }
         val statusView = voiceStatus ?: return
         statusView.text = "正在处理上传的音频…"
         Thread {
@@ -2854,6 +2798,289 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread { statusView.text = "处理失败：${e.message}，换个 mp3/m4a/wav 文件试试" }
+            }
+        }.start()
+    }
+
+    // ------------------------------------------------- 数据备份与迁移
+    private var pendingRestoreUri: Uri? = null
+
+    private fun exportBackup() {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/zip"
+            putExtra(Intent.EXTRA_TITLE, "X配音备份-" +
+                SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date()) + ".zip")
+        }
+        startActivityForResult(intent, 43)
+    }
+
+    private fun pickBackupFile() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/zip"
+        }
+        startActivityForResult(intent, 44)
+    }
+
+    private fun writeBackup(uri: Uri) {
+        Thread {
+            try {
+                val p = prefs()
+                val voicesArr = org.json.JSONArray()
+                val voiceFiles = mutableListOf<Pair<String, File>>()
+                try {
+                    val arr = org.json.JSONArray(p.getString("custom_voices", "[]"))
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val f = File(o.optString("path"))
+                        if (!f.exists()) continue
+                        val entry = "voices/${voiceFiles.size}.wav"
+                        val avatarFile = File(o.optString("avatar"))
+                        val avatarEntry = if (o.optString("avatar").isNotEmpty() &&
+                            avatarFile.exists()) "voices/avatar-${voiceFiles.size}.jpg" else ""
+                        voicesArr.put(JSONObject().apply {
+                            put("name", o.optString("name"))
+                            put("text", o.optString("text"))
+                            put("file", entry)
+                            if (avatarEntry.isNotEmpty()) put("avatar", avatarEntry)
+                        })
+                        voiceFiles.add(entry to f)
+                        if (avatarEntry.isNotEmpty()) voiceFiles.add(avatarEntry to avatarFile)
+                    }
+                } catch (e: Exception) { /* no custom voices */ }
+                val speeds = JSONObject()
+                for ((k, v) in p.all) {
+                    if (k.startsWith("voice_speed_") && v is Float) {
+                        speeds.put(k.removePrefix("voice_speed_"), v.toDouble())
+                    }
+                }
+                val manifest = JSONObject().apply {
+                    put("app", "X配音")
+                    put("version", 1)
+                    put("exported_at", System.currentTimeMillis())
+                    put("voices", voicesArr)
+                    put("favorites", org.json.JSONArray(
+                        (p.getStringSet("favorite_voices", emptySet()) ?: emptySet()).toList()))
+                    put("pinned", org.json.JSONArray(
+                        (p.getStringSet("pinned_voices", emptySet()) ?: emptySet()).toList()))
+                    put("speeds", speeds)
+                    put("settings", JSONObject().apply {
+                        put("theme_color", accentColor())
+                        put("dark_mode", darkMode)
+                        put("liquid_glass", liquidGlass)
+                        put("glass_transparency", glassTransparency)
+                        put("update_mirror", p.getString("update_mirror", "") ?: "")
+                        put("quality_steps", qualitySteps)
+                        put("auto_check_update", autoCheckUpdate)
+                    })
+                }
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    java.util.zip.ZipOutputStream(out).use { zip ->
+                        zip.putNextEntry(java.util.zip.ZipEntry("manifest.json"))
+                        zip.write(manifest.toString().toByteArray(Charsets.UTF_8))
+                        zip.closeEntry()
+                        for ((entry, f) in voiceFiles) {
+                            zip.putNextEntry(java.util.zip.ZipEntry(entry))
+                            f.inputStream().use { it.copyTo(zip) }
+                            zip.closeEntry()
+                        }
+                    }
+                } ?: throw IllegalStateException("无法写入文件")
+                toast("备份已导出（${voiceFiles.size} 个自加音色）")
+            } catch (e: Exception) {
+                toast("导出备份失败：${e.message}")
+            }
+        }.start()
+    }
+
+    private fun readBackupManifest(uri: Uri): JSONObject? {
+        return try {
+            contentResolver.openInputStream(uri)?.use { input ->
+                java.util.zip.ZipInputStream(input).use { zip ->
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        if (entry.name == "manifest.json") {
+                            val text = zip.readBytes().toString(Charsets.UTF_8)
+                            val json = JSONObject(text)
+                            return if (json.optString("app") == "X配音" &&
+                                json.optInt("version", 0) >= 1) json else null
+                        }
+                        entry = zip.nextEntry
+                    }
+                    null
+                }
+            }
+        } catch (e: Exception) { null }
+    }
+
+    private fun confirmRestoreBackup(uri: Uri) {
+        Thread {
+            val manifest = readBackupManifest(uri)
+            runOnUiThread {
+                if (manifest == null) {
+                    toast("这个文件不是 X配音备份，恢复取消")
+                    return@runOnUiThread
+                }
+                pendingRestoreUri = uri
+                val voiceCount = manifest.optJSONArray("voices")?.length() ?: 0
+                val accent = accentColor()
+                val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
+                val content = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = rounded(sheetBg, 28, strokeColor())
+                    setPadding(dp(24), dp(24), dp(24), dp(20))
+                }
+                content.addView(label("从备份恢复？", 22f, bold = true))
+                content.addView(label(
+                    "备份里有 $voiceCount 个自加音色。恢复会合并音色（已有的不重复加），" +
+                        "并覆盖当前收藏、置顶、保存语速和设置。",
+                    14f, color = subColor()).apply { setPadding(0, dp(10), 0, 0) })
+                lateinit var dialog: android.app.Dialog
+                content.addView(Button(this).apply {
+                    text = "恢复"
+                    textSize = 17f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    setShadowLayer(3f, 0f, 1f, Color.argb(90, 0, 0, 0))
+                    background = rounded(accent, 28)
+                    stateListAnimator = null
+                    setOnClickListener {
+                        dialog.dismiss()
+                        restoreBackup(uri, manifest)
+                    }
+                }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(18) })
+                content.addView(Button(this).apply {
+                    text = "取消"
+                    textSize = 16f
+                    setTextColor(textColor())
+                    background = rounded(
+                        if (darkMode) Color.parseColor("#232327")
+                        else Color.parseColor("#EFF0F4"), 28, strokeColor())
+                    stateListAnimator = null
+                    setOnClickListener { dialog.dismiss() }
+                }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(12) })
+                dialog = android.app.Dialog(this).apply {
+                    setContentView(content)
+                    window?.apply {
+                        setBackgroundDrawable(
+                            android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                        setGravity(Gravity.BOTTOM)
+                        setLayout(
+                            (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                            WindowManager.LayoutParams.WRAP_CONTENT)
+                        attributes = attributes.apply { y = dp(18) }
+                        setDimAmount(0.72f)
+                    }
+                }
+                dialog.show()
+            }
+        }.start()
+    }
+
+    private fun restoreBackup(uri: Uri, manifest: JSONObject) {
+        Thread {
+            try {
+                // Extract voice wavs from the zip first.
+                val wanted = mutableMapOf<String, ByteArray>()
+                val voicesArr = manifest.optJSONArray("voices") ?: org.json.JSONArray()
+                val wantedNames = mutableSetOf<String>()
+                for (i in 0 until voicesArr.length()) {
+                    val vo = voicesArr.optJSONObject(i) ?: continue
+                    vo.optString("file").takeIf { it.isNotEmpty() }
+                        ?.let { wantedNames.add(it) }
+                    vo.optString("avatar").takeIf { it.isNotEmpty() }
+                        ?.let { wantedNames.add(it) }
+                }
+                contentResolver.openInputStream(uri)?.use { input ->
+                    java.util.zip.ZipInputStream(input).use { zip ->
+                        var entry = zip.nextEntry
+                        while (entry != null) {
+                            if (entry.name in wantedNames) {
+                                wanted[entry.name] = zip.readBytes()
+                            }
+                            entry = zip.nextEntry
+                        }
+                    }
+                } ?: throw IllegalStateException("打不开备份文件")
+                val dir = File(filesDir, "voices").apply { mkdirs() }
+                val existing = try {
+                    org.json.JSONArray(prefs().getString("custom_voices", "[]"))
+                } catch (e: Exception) { org.json.JSONArray() }
+                val existingKeys = mutableSetOf<String>()
+                for (i in 0 until existing.length()) {
+                    val o = existing.optJSONObject(i) ?: continue
+                    existingKeys.add(o.optString("name") + "\u0000" + o.optString("text"))
+                }
+                var restored = 0
+                for (i in 0 until voicesArr.length()) {
+                    val o = voicesArr.optJSONObject(i) ?: continue
+                    val name = o.optString("name")
+                    val text = o.optString("text")
+                    if (name.isEmpty()) continue
+                    if ((name + "\u0000" + text) in existingKeys) continue
+                    val bytes = wanted[o.optString("file")] ?: continue
+                    var dest = File(dir, "custom-${System.currentTimeMillis()}-$i.wav")
+                    var suffix = 1
+                    while (dest.exists()) {
+                        dest = File(dir,
+                            "custom-${System.currentTimeMillis()}-$i-${suffix++}.wav")
+                    }
+                    dest.writeBytes(bytes)
+                    val avatarBytes = wanted[o.optString("avatar")]
+                    val avatarDest = if (avatarBytes != null) {
+                        File(dir, "avatar-${System.currentTimeMillis()}-$i.jpg")
+                            .apply { writeBytes(avatarBytes) }
+                    } else null
+                    existing.put(JSONObject().apply {
+                        put("name", name); put("path", dest.absolutePath); put("text", text)
+                        if (avatarDest != null) put("avatar", avatarDest.absolutePath)
+                    })
+                    existingKeys.add(name + "\u0000" + text)
+                    restored++
+                }
+                val editor = prefs().edit()
+                editor.putString("custom_voices", existing.toString())
+                fun nameSet(key: String): Set<String> {
+                    val arr = manifest.optJSONArray(key) ?: return emptySet()
+                    return (0 until arr.length()).mapNotNull {
+                        arr.optString(it).takeIf { n -> n.isNotEmpty() }
+                    }.toSet()
+                }
+                editor.putStringSet("favorite_voices", nameSet("favorites"))
+                editor.putStringSet("pinned_voices", nameSet("pinned"))
+                val speeds = manifest.optJSONObject("speeds")
+                if (speeds != null) {
+                    val keys = speeds.keys()
+                    while (keys.hasNext()) {
+                        val name = keys.next()
+                        editor.putFloat("voice_speed_$name",
+                            speeds.optDouble(name, 1.0).toFloat().coerceIn(0.5f, 1.5f))
+                    }
+                }
+                val settings = manifest.optJSONObject("settings")
+                if (settings != null) {
+                    if (settings.has("theme_color")) {
+                        editor.putInt("theme_color", settings.optInt("theme_color"))
+                    }
+                    editor.putBoolean("dark_mode", settings.optBoolean("dark_mode", true))
+                    editor.putBoolean("liquid_glass",
+                        settings.optBoolean("liquid_glass", true))
+                    editor.putInt("glass_transparency",
+                        settings.optInt("glass_transparency", 75).coerceIn(0, 95))
+                    editor.putString("update_mirror", settings.optString("update_mirror", ""))
+                    editor.putInt("quality_steps",
+                        if (settings.optInt("quality_steps", 8) == 4) 4 else 8)
+                    editor.putBoolean("auto_check_update",
+                        settings.optBoolean("auto_check_update", true))
+                }
+                editor.apply()
+                runOnUiThread {
+                    toast("恢复完成：新增 $restored 个音色，设置已恢复")
+                    recreate()
+                }
+            } catch (e: Exception) {
+                toast("恢复失败：${e.message}")
             }
         }.start()
     }
@@ -3181,7 +3408,7 @@ class MainActivity : ComponentActivity() {
         private const val UPDATE_API_URL =
             "https://api.github.com/repos/510790312-qq/bodle-voice/releases/latest"
 
-        private data class Voice(val name: String, val assetPath: String, val referenceText: String)
+        private data class Voice(val name: String, val assetPath: String, val referenceText: String, val avatarPath: String = "")
 
         // Bundled voices: Bodle's own recording, plus guest voices
         // (all used with permission).
