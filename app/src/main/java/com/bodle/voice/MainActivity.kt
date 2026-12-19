@@ -119,11 +119,11 @@ class MainActivity : ComponentActivity() {
     private val liquidGlassState = mutableStateOf(true)
     private var selectedVoiceIndex = 0
     private var qualitySteps = 8
-    // 情绪预设：0 平静（默认）/ 1 开心 / 2 兴奋 / 3 笑声 / 4 难过 /
-    // 5 生气 / 6 偷摸 / 7 低语 / 8 休息
+    // 情绪预设：0 平静（默认）/ 1 开心 / 2 兴奋 / 3 笑声 / 4 害羞 /
+    // 5 诱惑 / 6 难过 / 7 生气 / 8 偷摸 / 9 低语 / 10 休息
     private var emotionPreset = 0
     private val emotionNames = listOf(
-        "平静", "开心", "兴奋", "笑声", "难过", "生气", "偷摸", "低语", "休息")
+        "平静", "开心", "兴奋", "笑声", "害羞", "诱惑", "难过", "生气", "偷摸", "低语", "休息")
     private var emotionValueLabel: TextView? = null
     private var speed = 1.0f
     private var restoredSpeed: Float? = null
@@ -163,18 +163,36 @@ class MainActivity : ComponentActivity() {
         selectedVoiceIndex = p.getInt("selected_voice", 0)
             .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
         qualitySteps = if (p.getInt("quality_steps", 8) == 4) 4 else 8
-        // v1.3.6 inserts 兴奋/笑声 before 难过 and appends 低语/休息.
-        // Migrate a pre-1.3.6 saved index once so the selected emotion
-        // itself (not just its old numeric position) is preserved.
-        emotionPreset = if (p.getInt("emotion_preset_order", 1) >= 2) {
-            p.getInt("emotion_preset", 0).coerceIn(0, 8)
-        } else {
-            val migrated = when (p.getInt("emotion_preset", 0).coerceIn(0, 4)) {
-                0 -> 0; 1 -> 1; 2 -> 4; 3 -> 5; else -> 6
+        // Migrate saved indices when presets are inserted so the selected
+        // emotion itself (not just its old numeric position) is preserved:
+        // order 1 = pre-1.3.6 (5 presets), order 2 = v1.3.6 (9 presets),
+        // order 3 = v1.3.7 inserts 害羞 after 笑声 (10 presets);
+        // order 4 = v1.3.7 also inserts 诱惑 after 害羞 (11 presets),
+        // shifting 难过/生气/偷摸/低语/休息 to 6-10.
+        emotionPreset = when (p.getInt("emotion_preset_order", 1)) {
+            4 -> p.getInt("emotion_preset", 0).coerceIn(0, 10)
+            3 -> {
+                val old = p.getInt("emotion_preset", 0).coerceIn(0, 9)
+                val migrated = if (old >= 5) old + 1 else old
+                p.edit().putInt("emotion_preset", migrated)
+                    .putInt("emotion_preset_order", 4).apply()
+                migrated
             }
-            p.edit().putInt("emotion_preset", migrated)
-                .putInt("emotion_preset_order", 2).apply()
-            migrated
+            2 -> {
+                val old = p.getInt("emotion_preset", 0).coerceIn(0, 8)
+                val migrated = if (old >= 4) old + 2 else old
+                p.edit().putInt("emotion_preset", migrated)
+                    .putInt("emotion_preset_order", 4).apply()
+                migrated
+            }
+            else -> {
+                val migrated = when (p.getInt("emotion_preset", 0).coerceIn(0, 4)) {
+                    0 -> 0; 1 -> 1; 2 -> 6; 3 -> 7; else -> 8
+                }
+                p.edit().putInt("emotion_preset", migrated)
+                    .putInt("emotion_preset_order", 4).apply()
+                migrated
+            }
         }
         if (savedInstanceState != null) {
             restoredInput = savedInstanceState.getString("input")
@@ -183,7 +201,7 @@ class MainActivity : ComponentActivity() {
             selectedVoiceIndex = savedInstanceState.getInt("voice", selectedVoiceIndex)
                 .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
             qualitySteps = if (savedInstanceState.getInt("steps", qualitySteps) == 4) 4 else 8
-            emotionPreset = savedInstanceState.getInt("emotion", emotionPreset).coerceIn(0, 8)
+            emotionPreset = savedInstanceState.getInt("emotion", emotionPreset).coerceIn(0, 10)
             restoredSpeed = savedInstanceState.getFloat("speed", 1.0f)
             speed = restoredSpeed ?: 1.0f
             currentPage = savedInstanceState.getInt("page", 2)
@@ -365,7 +383,7 @@ class MainActivity : ComponentActivity() {
 
 
     /**
-     * Emotion picker in the unified bottom-sheet template: nine plain
+     * Emotion picker in the unified bottom-sheet template: eleven plain
      * selectable rows (no capsule / button group), selected row in the
      * accent colour with a check mark. Tapping a row saves and closes.
      */
@@ -397,7 +415,7 @@ class MainActivity : ComponentActivity() {
                 setOnClickListener {
                     emotionPreset = index
                     prefs().edit().putInt("emotion_preset", index)
-                        .putInt("emotion_preset_order", 2).apply()
+                        .putInt("emotion_preset_order", 4).apply()
                     emotionValueLabel?.text = "$name  ›"
                     dialog.dismiss()
                 }
@@ -621,6 +639,37 @@ class MainActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
         }
         inputCard.addView(input)
+        // Inline emotion tag chips: tap inserts [情绪] at the cursor;
+        // generation then speaks the following text in that emotion.
+        val chipNames = emotionNames + "停顿"
+        chipNames.chunked(6).forEach { rowNames ->
+            val chipRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                    topMargin = dp(10)
+                }
+            }
+            rowNames.forEachIndexed { i, name ->
+                val chipColor = if (name == "停顿") subColor() else accentColor()
+                chipRow.addView(label(name, 14f, color = chipColor).apply {
+                    gravity = Gravity.CENTER
+                    background = rounded(Color.TRANSPARENT, 16, chipColor)
+                    setPadding(0, dp(8), 0, dp(8))
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = "插入[$name]标签"
+                    setOnClickListener { insertEmotionTag(name) }
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    if (i < rowNames.lastIndex) rightMargin = dp(8)
+                })
+            }
+            inputCard.addView(chipRow)
+        }
+        inputCard.addView(label(
+            "在文字前加[情绪]，这句就用这个情绪念；[停顿]停一下，[笑声]单独放就是笑声。",
+            12.5f, color = subColor()).apply {
+            setPadding(dp(2), dp(10), dp(2), 0)
+        })
         home.addView(inputCard)
 
         val optionCard = card()
@@ -1861,16 +1910,16 @@ class MainActivity : ComponentActivity() {
             1, 3 -> s.replace("。", "！").replace("!", "！")
                 .replace(Regex("！{2,}"), "！")
             // 兴奋 / 生气： stronger double-exclamation endings.
-            2, 5 -> s.replace("。", "！！")
+            2, 7 -> s.replace("。", "！！")
                 .replace(Regex("(?<!！)！(?!！)"), "！！")
                 .replace("!", "！！")
                 .replace(Regex("！{3,}"), "！！")
-            // 难过 / 低语： trailing-off endings.
-            4, 7 -> s.replace("。", "…").replace("！", "…").replace("!", "…")
+            // 害羞 / 难过 / 低语： trailing-off endings.
+            4, 6, 9 -> s.replace("。", "…").replace("！", "…").replace("!", "…")
                 .replace(Regex("…{2,}"), "…")
-            6 -> {
-                // 偷摸： hushed endings + slight pauses after commas in
-                // longer sentences, like whispering so nobody hears.
+            5, 8 -> {
+                // 诱惑 / 偷摸： trailing-off endings + slight pauses after
+                // commas in longer sentences, slow and lingering.
                 var t = s.replace("。", "…").replace("！", "…").replace("!", "…")
                     .replace(Regex("…{2,}"), "…")
                 if (t.length > 14) t = t.replace("，", "，…")
@@ -1878,19 +1927,19 @@ class MainActivity : ComponentActivity() {
                 t
             }
             // 休息： keep calm full stops, soften exclamations to ….
-            8 -> s.replace("！", "…").replace("!", "…")
+            10 -> s.replace("！", "…").replace("!", "…")
                 .replace(Regex("…{2,}"), "…")
             else -> s
         }
         if (!question) {
             val suffix = when (preset) {
-                1, 3 -> "！"; 2, 5 -> "！！"; 4, 6, 7, 8 -> "…"; else -> ""
+                1, 3 -> "！"; 2, 7 -> "！！"; 4, 5, 6, 8, 9, 10 -> "…"; else -> ""
             }
             // Drop a trailing soft punctuation so the ending lands cleanly.
             s = s.trimEnd('，', ',', '、', '；', ';', '：', ':')
             // 休息 may legitimately end with 。; don't force … after it.
             val alreadyEnded = s.endsWith(suffix) ||
-                (preset == 8 && s.endsWith("。"))
+                (preset == 10 && s.endsWith("。"))
             if (suffix.isNotEmpty() && !alreadyEnded) s += suffix
         }
         if (preset == 3 && !hasLaughter) {
@@ -1905,21 +1954,27 @@ class MainActivity : ComponentActivity() {
         return s
     }
 
+    // ZipVoice's speed is strongly non-linear (measured 2026-12-19 with
+    // the Bodle voice: 1.15 roughly halves the audio and squeezes the
+    // words together, 0.82 stretches it ~1.7x), so keep the multipliers
+    // close to 1.0. 偷摸 (8) keeps its user-approved 0.88.
     private fun emotionSpeedMultiplier(preset: Int): Float = when (preset) {
-        1 -> 1.08f; 2 -> 1.15f; 3 -> 1.05f; 4 -> 0.88f; 5 -> 1.05f
-        6 -> 0.88f; 7 -> 0.90f; 8 -> 0.82f; else -> 1.0f
+        1 -> 1.03f; 2 -> 1.05f; 3 -> 1.02f; 4 -> 0.95f; 5 -> 0.90f
+        6 -> 0.96f; 7 -> 1.03f; 8 -> 0.88f; 9 -> 0.96f; 10 -> 0.93f
+        else -> 1.0f
     }
 
     /** Pitch shift by linear-interpolation resampling + gain/soft-clip. */
     private fun applyEmotionAudio(samples: FloatArray, preset: Int): FloatArray {
         if (preset == 0 || samples.isEmpty()) return samples
         val pitch = when (preset) {
-            1 -> 1.06f; 2 -> 1.10f; 3 -> 1.08f; 4 -> 0.94f; 5 -> 1.03f
-            6 -> 0.95f; 7 -> 0.98f; 8 -> 0.93f; else -> 1.0f
+            1 -> 1.06f; 2 -> 1.10f; 3 -> 1.08f; 4 -> 1.05f; 5 -> 0.96f
+            6 -> 0.94f; 7 -> 1.03f; 8 -> 0.95f; 9 -> 0.98f; 10 -> 0.93f
+            else -> 1.0f
         }
         val gain = when (preset) {
-            1, 3, 5 -> 1.1f; 2 -> 1.15f; 4 -> 0.9f; 6 -> 0.32f
-            7 -> 0.45f; 8 -> 0.85f; else -> 1.0f
+            1, 3, 7 -> 1.1f; 2 -> 1.15f; 4 -> 0.8f; 5, 10 -> 0.85f
+            6 -> 0.9f; 8 -> 0.32f; 9 -> 0.45f; else -> 1.0f
         }
         val outSize = (samples.size / pitch).toInt().coerceAtLeast(1)
         val out = FloatArray(outSize)
@@ -1936,20 +1991,23 @@ class MainActivity : ComponentActivity() {
             out[i] = v.coerceIn(-1f, 1f)
         }
         when (preset) {
-            // 偷摸： most muffled/quiet; 低语： breathier, less muffled;
-            // 休息： gentle lowpass only, no added breath noise.
-            6 -> whisperify(out, alpha = 0.22f, noiseLevel = 0.30f)
-            7 -> whisperify(out, alpha = 0.30f, noiseLevel = 0.38f)
-            8 -> whisperify(out, alpha = 0.60f, noiseLevel = 0f)
+            // 害羞/诱惑： soft and breathy; 偷摸： most muffled/quiet;
+            // 低语： breathier, less muffled; 休息： gentle lowpass only.
+            4 -> whisperify(out, alpha = 0.50f, noiseLevel = 0.12f)
+            5 -> whisperify(out, alpha = 0.45f, noiseLevel = 0.22f)
+            8 -> whisperify(out, alpha = 0.22f, noiseLevel = 0.30f)
+            9 -> whisperify(out, alpha = 0.30f, noiseLevel = 0.38f)
+            10 -> whisperify(out, alpha = 0.60f, noiseLevel = 0f)
         }
         return out
     }
 
     /**
      * Whisper-ify in place: one-pole lowpass muffles the voice and
-     * breath noise shaped by the signal envelope is mixed in. 偷摸 uses
-     * alpha 0.22 / noise 0.30, 低语 alpha 0.30 / noise 0.38, and 休息
-     * alpha 0.60 with no noise. Still intelligible.
+     * breath noise shaped by the signal envelope is mixed in. 害羞 uses
+     * alpha 0.50 / noise 0.12, 诱惑 alpha 0.45 / noise 0.22, 偷摸
+     * alpha 0.22 / noise 0.30, 低语 alpha 0.30 / noise 0.38, and
+     * 休息 alpha 0.60 with no noise.
      */
     private fun whisperify(x: FloatArray, alpha: Float, noiseLevel: Float) {
         var lp = 0f                 // lowpassed signal state
@@ -1971,6 +2029,94 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Insert [name] at the cursor in the 文案 input, replacing any
+     *  selection, and leave the cursor right after the tag. */
+    private fun insertEmotionTag(name: String) {
+        val tag = "[$name]"
+        val start = input.selectionStart.coerceIn(0, input.text.length)
+        val end = input.selectionEnd.coerceIn(start, input.text.length)
+        input.text.replace(start, end, tag)
+        input.setSelection(start + tag.length)
+        input.requestFocus()
+    }
+
+    // One unit of generation work: either a chunk of text spoken in one
+    // emotion, or a [停顿] silence.
+    private sealed class GenJob {
+        data class Speech(
+            val text: String, val emotion: Int,
+            val isFirst: Boolean, val isLast: Boolean,
+            val hasLaughter: Boolean,
+        ) : GenJob()
+        object Pause : GenJob()
+    }
+
+    /**
+     * Parse inline emotion tags, e.g.
+     * "[开心]你好[停顿][兴奋]一块去玩呀！[笑声]".
+     * Text before the first tag uses [defaultEmotion] (the picker row);
+     * each tag sets the emotion for the text after it until the next
+     * tag. [停顿] becomes ~0.6s of silence and keeps the emotion.
+     * [笑声] with text after it is the laugh emotion for that text;
+     * [笑声] with no text after it (end, or another tag next) is a
+     * standalone laugh and leaves the current emotion unchanged.
+     * Unknown [xxx] is not a tag and stays literal text.
+     */
+    private fun parseEmotionJobs(text: String, defaultEmotion: Int): List<GenJob> {
+        val tagRegex = Regex(
+            "\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|生气|偷摸|低语|休息|停顿)\\]")
+        // Tokenize into tag names and the text between them.
+        val tokens = mutableListOf<Pair<Boolean, String>>() // isTag to value
+        var pos = 0
+        for (m in tagRegex.findAll(text)) {
+            if (m.range.first > pos) {
+                tokens.add(false to text.substring(pos, m.range.first))
+            }
+            tokens.add(true to m.groupValues[1])
+            pos = m.range.last + 1
+        }
+        if (pos < text.length) tokens.add(false to text.substring(pos))
+
+        val jobs = mutableListOf<GenJob>()
+        var current = defaultEmotion
+        fun addSegment(segment: String, emotion: Int) {
+            val chunks = splitText(segment)
+            val hasLaughter = chunks.any { it.contains('哈') }
+            chunks.forEachIndexed { i, chunk ->
+                jobs.add(GenJob.Speech(
+                    chunk, emotion,
+                    isFirst = i == 0, isLast = i == chunks.lastIndex,
+                    hasLaughter = hasLaughter))
+            }
+        }
+        tokens.forEachIndexed { i, (isTag, value) ->
+            if (!isTag) {
+                if (value.isNotBlank()) addSegment(value, current)
+            } else if (value == "停顿") {
+                jobs.add(GenJob.Pause)
+            } else if (value == "笑声") {
+                val next = tokens.getOrNull(i + 1)
+                if (next != null && !next.first && next.second.isNotBlank()) {
+                    current = 3 // laugh emotion for the following text
+                } else {
+                    // Standalone laugh; hasLaughter=true stops emotionText
+                    // wrapping it in even more 哈哈哈.
+                    jobs.add(GenJob.Speech(
+                        "哈哈哈哈", 3,
+                        isFirst = true, isLast = true, hasLaughter = true))
+                }
+            } else {
+                current = emotionNames.indexOf(value).coerceAtLeast(0)
+            }
+        }
+        // A pause with nothing before/after it is just dead air.
+        while (jobs.firstOrNull() is GenJob.Pause) jobs.removeAt(0)
+        while (jobs.lastOrNull() is GenJob.Pause) {
+            jobs.removeAt(jobs.lastIndex)
+        }
+        return jobs
+    }
+
     private fun onGenerate() {
         if (generating) return
         val text = input.text.toString().trim()
@@ -1978,12 +2124,18 @@ class MainActivity : ComponentActivity() {
             toast("先输入要配音的文字")
             return
         }
-        val chunks = splitText(text)
+        // Snapshot the picker emotion as the default for untagged text;
+        // inline [情绪] tags override it per segment. Emotion speed
+        // multipliers stack on the slider speed for this run only
+        // (saved per-voice speed is untouched).
+        val jobs = parseEmotionJobs(text, emotionPreset)
+        val speechJobs = jobs.filterIsInstance<GenJob.Speech>()
+        if (speechJobs.isEmpty()) {
+            toast("先输入要配音的文字")
+            return
+        }
+        val baseSpeed = this.speed
         val steps = qualitySteps
-        // Snapshot emotion too; its speed multiplier stacks on the slider
-        // speed for this run only (saved per-voice speed is untouched).
-        val emotion = emotionPreset
-        val speed = (this.speed * emotionSpeedMultiplier(emotion)).coerceIn(0.5f, 1.6f)
         // Snapshot the voice now too: switching voices while generation is
         // queued/running must not change what this run uses.
         val voice = allVoices()[selectedVoiceIndex.coerceIn(0, allVoices().size - 1)]
@@ -2001,32 +2153,53 @@ class MainActivity : ComponentActivity() {
                 val ref = readReferenceWav(voice.assetPath)
                 val all = ArrayList<Float>()
                 var sampleRate = engine.sampleRate()
-                val hasLaughter = chunks.any { it.contains('哈') }
-                chunks.forEachIndexed { index, chunk ->
-                    val emoTag = if (emotion != 0) "（${emotionNames[emotion]}）" else ""
-                    setStatus("正在生成第 ${index + 1}/${chunks.size} 段$emoTag…\n「${chunk.take(40)}」")
-                    val gen = GenerationConfig(
-                        silenceScale = 0.2f,
-                        speed = speed,
-                        referenceAudio = ref,
-                        referenceSampleRate = 24000,
-                        referenceText = voice.referenceText,
-                        numSteps = steps,
-                    )
-                    val audio = engine.generateWithConfig(
-                        emotionText(
-                            chunk, emotion,
-                            isFirst = index == 0,
-                            isLast = index == chunks.lastIndex,
-                            hasLaughter = hasLaughter,
-                        ), gen)
-                    sampleRate = audio.sampleRate
-                    if (all.isNotEmpty()) {
-                        repeat(sampleRate / 4) { all.add(0f) } // 0.25s pause
+                var speechIndex = 0
+                for (job in jobs) {
+                    when (job) {
+                        is GenJob.Pause -> {
+                            // [停顿]: ~0.6s silence, on top of the 0.25s
+                            // sentence pause added before the next chunk.
+                            if (all.isNotEmpty()) {
+                                repeat((sampleRate * 0.6f).toInt()) {
+                                    all.add(0f)
+                                }
+                            }
+                        }
+                        is GenJob.Speech -> {
+                            speechIndex++
+                            val emoTag = if (job.emotion != 0) {
+                                "（${emotionNames[job.emotion]}）"
+                            } else ""
+                            setStatus("正在生成第 $speechIndex/${speechJobs.size} 段$emoTag…\n「${job.text.take(40)}」")
+                            val gen = GenerationConfig(
+                                silenceScale = 0.2f,
+                                speed = (baseSpeed *
+                                    emotionSpeedMultiplier(job.emotion))
+                                    .coerceIn(0.5f, 1.6f),
+                                referenceAudio = ref,
+                                referenceSampleRate = 24000,
+                                referenceText = voice.referenceText,
+                                numSteps = steps,
+                            )
+                            val audio = engine.generateWithConfig(
+                                emotionText(
+                                    job.text, job.emotion,
+                                    isFirst = job.isFirst,
+                                    isLast = job.isLast,
+                                    hasLaughter = job.hasLaughter,
+                                ), gen)
+                            sampleRate = audio.sampleRate
+                            if (all.isNotEmpty()) {
+                                repeat(sampleRate / 4) { all.add(0f) }
+                            }
+                            // DSP per segment so mixed emotions each get
+                            // their own pitch/gain/whisper treatment.
+                            for (s in applyEmotionAudio(
+                                audio.samples, job.emotion)) all.add(s)
+                        }
                     }
-                    for (s in audio.samples) all.add(s)
                 }
-                val samples = applyEmotionAudio(FloatArray(all.size) { all[it] }, emotion)
+                val samples = FloatArray(all.size) { all[it] }
                 setStatus("配音生成好了，正在转成 MP3…")
                 val outFile = File(cacheDir, "last.mp3")
                 Mp3Encoder.encode(samples, sampleRate, outFile)
@@ -2037,7 +2210,13 @@ class MainActivity : ComponentActivity() {
                     playBtn.isEnabled = true; playBtn.alpha = 1f
                     saveBtn.isEnabled = true; saveBtn.alpha = 1f
                     shareBtn.isEnabled = true; shareBtn.alpha = 1f
-                    val emoTag = if (emotion != 0) "（${emotionNames[emotion]}）" else ""
+                    val usedEmotions = speechJobs.map { it.emotion }.distinct()
+                    val emoTag = when {
+                        usedEmotions.size > 1 -> "（多情绪）"
+                        usedEmotions.singleOrNull()?.let { it != 0 } == true ->
+                            "（${emotionNames[usedEmotions[0]]}）"
+                        else -> ""
+                    }
                     setStatus("生成好了$emoTag：%.1f 秒音频，用了 %d 秒。点播放试听，或保存到下载文件夹。".format(seconds, took))
                 }
             } catch (e: Exception) {
