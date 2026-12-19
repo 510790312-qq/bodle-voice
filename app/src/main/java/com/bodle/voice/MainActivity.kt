@@ -140,7 +140,7 @@ class MainActivity : ComponentActivity() {
     private var backToTopBtn: Button? = null
     private var autoCheckUpdate = true
     private var currentPage = 0
-    private var voiceSegmented: LinearLayout? = null
+    private var homeVoiceBox: LinearLayout? = null
     private val pageViews = mutableListOf<View>()
     private val voiceCards = mutableListOf<LinearLayout>()
     private var restoredInput: String? = null
@@ -497,10 +497,48 @@ class MainActivity : ComponentActivity() {
         voiceSearchEmpty?.visibility = if (visible == 0) View.VISIBLE else View.GONE
     }
 
+    /**
+     * 配音页音色区两行：「全部音色」在上、「收藏」在下。每行里当前
+     * 正在用的音色排第一位（收藏行仅当它在收藏里时），其余按原序；
+     * 点选切换音色并重排两行，高亮同步。
+     */
+    private fun refreshHomeVoiceRows() {
+        val box = homeVoiceBox ?: return
+        box.removeAllViews()
+        val voices = allVoices()
+        fun ordered(indices: List<Int>): List<Int> =
+            if (selectedVoiceIndex in indices) {
+                listOf(selectedVoiceIndex) +
+                    indices.filter { it != selectedVoiceIndex }
+            } else indices
+        fun addRow(title: String, indices: List<Int>, emptyHint: String?) {
+            box.addView(label(title, 16f, bold = true))
+            if (indices.isEmpty()) {
+                if (emptyHint != null) box.addView(
+                    label(emptyHint, 13f, color = subColor()).apply {
+                        setPadding(dp(2), dp(8), dp(2), dp(14))
+                    })
+                return
+            }
+            val rowIndices = ordered(indices)
+            box.addView(segmented(
+                rowIndices.map { voices[it].name },
+                rowIndices.indexOf(selectedVoiceIndex),
+            ) { selectVoice(rowIndices[it]) })
+        }
+        addRow("全部音色", voices.indices.toList(), null)
+        val favs = favoriteNames()
+        addRow(
+            "收藏",
+            voices.indices.filter { voices[it].name in favs },
+            "暂无收藏，在音色页点 ☆ 收藏后会显示在这里",
+        )
+    }
+
     private fun selectVoice(index: Int) {
         selectedVoiceIndex = index
         prefs().edit().putInt("selected_voice", index).apply()
-        refreshSegmented(voiceSegmented, homeVoiceIndices().indexOf(index))
+        refreshHomeVoiceRows()
         voiceCards.forEachIndexed { i, cardView ->
             cardView.background = rounded(cardColor(), 24,
                 if (i == index) accentColor() else strokeColor())
@@ -601,22 +639,13 @@ class MainActivity : ComponentActivity() {
         home.addView(inputCard)
 
         val optionCard = card()
-        val homeIndices = homeVoiceIndices()
-        // Keep the highlighted home voice and the voice actually used in sync:
-        // if favorites hide the current selection, fall back to the first shown.
-        // Persist the fallback too, so a cold start restores the same voice
-        // that is highlighted here (and whose saved speed is loaded below).
-        if (selectedVoiceIndex !in homeIndices) {
-            selectedVoiceIndex = homeIndices.first()
-            prefs().edit().putInt("selected_voice", selectedVoiceIndex).apply()
+        // Two voice rows: 全部音色 on top, 收藏 below; the voice in use
+        // sits first in each row (see refreshHomeVoiceRows).
+        homeVoiceBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
-        optionCard.addView(label(
-            if (homeIndices.size == allVoices().size) "音色" else "音色（收藏）", 16f, bold = true))
-        voiceSegmented = segmented(
-            homeIndices.map { allVoices()[it].name },
-            homeIndices.indexOf(selectedVoiceIndex).coerceAtLeast(0),
-        ) { selectVoice(homeIndices[it]) }
-        optionCard.addView(voiceSegmented)
+        optionCard.addView(homeVoiceBox)
+        refreshHomeVoiceRows()
         optionCard.addView(label("生成模式", 16f, bold = true))
         optionCard.addView(capsuleToggle("快速", "高质量", if (qualitySteps == 4) 0 else 1, { index ->
             qualitySteps = if (index == 0) 4 else 8
@@ -794,7 +823,24 @@ class MainActivity : ComponentActivity() {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(15), 0, 0, 0)
             }
-            column.addView(label(voice.name, 19f, bold = true))
+            val nameRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            nameRow.addView(label(voice.name, 19f, bold = true))
+            if (voice.emotion.isNotEmpty()) {
+                // Auto-analysed clone emotion as a small tag by the name.
+                nameRow.addView(label(voice.emotion, 12f, color = accentColor()).apply {
+                    background = rounded(
+                        Color.argb(30, Color.red(accentColor()),
+                            Color.green(accentColor()), Color.blue(accentColor())),
+                        10, accentColor())
+                    setPadding(dp(8), dp(2), dp(8), dp(2))
+                }, LinearLayout.LayoutParams(-2, -2).apply {
+                    leftMargin = dp(10)
+                })
+            }
+            column.addView(nameRow)
             voiceCard.addView(column, LinearLayout.LayoutParams(0, -2, 1f))
             voiceCard.addView(label(if (index == selectedVoiceIndex) "✓" else "", 24f, bold = true, color = accentColor()))
             val isFav = voice.name in favoriteNames()
@@ -1085,7 +1131,7 @@ class MainActivity : ComponentActivity() {
             LinearLayout.LayoutParams(dp(38), -2))
         val autoColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         autoColumn.addView(label("自动检测更新", 17f))
-        autoColumn.addView(label("启动时自动检查 GitHub 新版本，关闭后仍可手动检查",
+        autoColumn.addView(label("启动时检查新版本，关闭后仍可手动检查",
             13f, color = subColor()).apply { setPadding(0, dp(3), dp(10), 0) })
         autoRow.addView(autoColumn, LinearLayout.LayoutParams(0, -2, 1f))
         autoRow.addView(Switch(this).apply {
@@ -1103,7 +1149,7 @@ class MainActivity : ComponentActivity() {
         updateCard.addView(divider())
         val mirrorNow = prefs().getString("update_mirror", "") ?: ""
         updateCard.addView(settingRow("⬇", "更新加速镜像",
-            "下载强制校验 SHA-256",
+            "留空则直连；",
             if (mirrorNow.isBlank()) "直连 GitHub" else mirrorNow.removePrefix("https://").trimEnd('/') + " ›") {
             showMirrorSheet()
         })
@@ -1251,13 +1297,33 @@ class MainActivity : ComponentActivity() {
         }
         updateExecutor.execute {
             try {
-                val latest = fetchLatestRelease()
+                // API first; on failure (e.g. GitHub API rate limit,
+                // which otherwise reads as 检测更新失败 even when the
+                // app is current) fall back to the releases/latest
+                // redirect, which is not API-rate-limited.
+                val latest = try {
+                    fetchLatestRelease()
+                } catch (apiError: Exception) {
+                    fetchLatestReleaseFallback() ?: throw apiError
+                }
                 runOnUiThread {
-                    if (latest != null && compareVersions(latest.version, currentVersionName()) > 0 &&
-                        (manual || prefs().getString("ignored_version", null) != latest.version)) {
-                        showUpdateDialog(latest)
-                    } else if (manual) {
-                        toast("已经是最新版本 ${currentVersionName()}")
+                    when {
+                        // No usable release info (draft/prerelease/no APK
+                        // asset/bad tag): that's a failed check, not
+                        // "already latest". Network errors land in catch.
+                        latest == null -> if (manual) {
+                            toast("检测更新失败：没拿到最新版本信息")
+                        }
+                        compareVersions(latest.version, currentVersionName()) > 0 -> {
+                            // Manual check shows the dialog even for an
+                            // ignored version; auto check stays silent.
+                            if (manual ||
+                                prefs().getString("ignored_version", null) != latest.version) {
+                                showUpdateDialog(latest)
+                            }
+                        }
+                        // tag <= current: genuinely up to date.
+                        manual -> toast("当前已是最新版本")
                     }
                 }
             } catch (e: Exception) {
@@ -1307,6 +1373,44 @@ class MainActivity : ComponentActivity() {
                 sizeBytes = asset.optLong("size", -1L),
                 sha256 = digest.substringAfter("sha256:", "").ifBlank { null },
             )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * Fallback latest-release lookup via the github.com
+     * /releases/latest redirect (Location: .../releases/tag/vX.Y.Z).
+     * Asset name/URL follow the project's fixed naming; size/SHA are
+     * unknown here, so download verification relies on the API path
+     * when available.
+     */
+    private fun fetchLatestReleaseFallback(): UpdateInfo? {
+        val conn = (URL(
+            "https://github.com/510790312-qq/bodle-voice/releases/latest")
+            .openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15000
+            readTimeout = 20000
+            instanceFollowRedirects = false
+            setRequestProperty("User-Agent", "BodleVoice/${currentVersionName()}")
+        }
+        try {
+            val location = conn.getHeaderField("Location") ?: return null
+            val tag = location.substringAfterLast("/tag/").trim()
+            val version = tag.removePrefix("v").removePrefix("V")
+            if (version.isEmpty() || version == location) return null
+            return UpdateInfo(
+                version = version,
+                title = "X配音 v$version",
+                notes = "",
+                apkName = "BodleVoice-v$version.apk",
+                downloadUrl = "https://github.com/510790312-qq/bodle-voice" +
+                    "/releases/download/v$version/BodleVoice-v$version.apk",
+                sizeBytes = -1L,
+                sha256 = null,
+            )
+        } catch (e: Exception) {
+            return null
         } finally {
             conn.disconnect()
         }
@@ -1891,7 +1995,12 @@ class MainActivity : ComponentActivity() {
         else -> 1.0f
     }
 
-    /** Pitch shift by linear-interpolation resampling + gain/soft-clip. */
+    /**
+     * Pitch shift by Catmull-Rom cubic resampling + gain/soft-clip.
+     * Linear interpolation left audible aliasing fizz （电流音） on the
+     * pitch-shifted presets; cubic interpolation plus a gentle
+     * anti-alias lowpass when decimating (pitch > 1) keeps it clean.
+     */
     private fun applyEmotionAudio(samples: FloatArray, preset: Int): FloatArray {
         if (preset == 0 || samples.isEmpty()) return samples
         val pitch = when (preset) {
@@ -1905,15 +2014,34 @@ class MainActivity : ComponentActivity() {
             6 -> 0.9f; 9 -> 1.2f; 10 -> 0.32f; 11 -> 0.45f; 14 -> 1.12f
             else -> 1.0f
         }
-        val outSize = (samples.size / pitch).toInt().coerceAtLeast(1)
+        // Anti-alias pre-filter when the resample decimates (pitch > 1):
+        // content above the new Nyquist would fold back as buzz.
+        val src = if (pitch > 1f) {
+            val alpha = (0.9f / pitch).coerceIn(0.5f, 1f)
+            val filtered = FloatArray(samples.size)
+            var lp = 0f
+            for (i in samples.indices) {
+                lp += alpha * (samples[i] - lp)
+                filtered[i] = lp
+            }
+            filtered
+        } else samples
+        val outSize = (src.size / pitch).toInt().coerceAtLeast(1)
         val out = FloatArray(outSize)
+        fun at(index: Int): Float =
+            src[index.coerceIn(0, src.size - 1)]
         for (i in 0 until outSize) {
             val pos = i * pitch
-            val idx = pos.toInt().coerceAtMost(samples.size - 1)
+            val idx = pos.toInt().coerceAtMost(src.size - 1)
             val frac = pos - idx
-            val a = samples[idx]
-            val b = if (idx + 1 < samples.size) samples[idx + 1] else a
-            var v = (a + (b - a) * frac) * gain
+            // Catmull-Rom cubic through the four neighbouring samples.
+            val p0 = at(idx - 1); val p1 = at(idx)
+            val p2 = at(idx + 1); val p3 = at(idx + 2)
+            val f2 = frac * frac; val f3 = f2 * frac
+            val interp = 0.5f * ((2f * p1) + (-p0 + p2) * frac +
+                (2f * p0 - 5f * p1 + 4f * p2 - p3) * f2 +
+                (-p0 + 3f * p1 - 3f * p2 + p3) * f3)
+            var v = interp * gain
             // Soft clip so the extra gain cannot hard-clip.
             if (v > 0.95f) v = 0.95f + (v - 0.95f) / (1f + (v - 0.95f) * 4f)
             else if (v < -0.95f) v = -0.95f + (v + 0.95f) / (1f - (v + 0.95f) * 4f)
@@ -1922,12 +2050,14 @@ class MainActivity : ComponentActivity() {
         when (preset) {
             // 害羞/诱惑： soft and breathy; 偷摸： most muffled/quiet;
             // 低语： breathier, less muffled; 休息： gentle lowpass only.
-            4 -> whisperify(out, alpha = 0.50f, noiseLevel = 0.12f)
-            5 -> whisperify(out, alpha = 0.45f, noiseLevel = 0.22f)
-            7 -> whisperify(out, alpha = 0.45f, noiseLevel = 0.10f)
-            10 -> whisperify(out, alpha = 0.22f, noiseLevel = 0.30f)
-            11 -> whisperify(out, alpha = 0.30f, noiseLevel = 0.38f)
-            12 -> whisperify(out, alpha = 0.50f, noiseLevel = 0.18f)
+            // Breath levels cut ~40% (v1.3.10): the old levels read as
+            // static/电流音 rather than breath, esp. 偷摸/低语.
+            4 -> whisperify(out, alpha = 0.50f, noiseLevel = 0.07f)
+            5 -> whisperify(out, alpha = 0.45f, noiseLevel = 0.13f)
+            7 -> whisperify(out, alpha = 0.45f, noiseLevel = 0.06f)
+            10 -> whisperify(out, alpha = 0.22f, noiseLevel = 0.18f)
+            11 -> whisperify(out, alpha = 0.30f, noiseLevel = 0.23f)
+            12 -> whisperify(out, alpha = 0.50f, noiseLevel = 0.11f)
             13 -> whisperify(out, alpha = 0.60f, noiseLevel = 0f)
         }
         return out
@@ -1935,29 +2065,90 @@ class MainActivity : ComponentActivity() {
 
     /**
      * Whisper-ify in place: one-pole lowpass muffles the voice and
-     * breath noise shaped by the signal envelope is mixed in. 害羞 uses
-     * alpha 0.50 / noise 0.12, 诱惑 alpha 0.45 / noise 0.22, 偷摸
-     * alpha 0.22 / noise 0.30, 低语 alpha 0.30 / noise 0.38, and
-     * 休息 alpha 0.60 with no noise.
+     * breath noise shaped by the signal envelope is mixed in.
+     *
+     * v1.3.10 anti-电流音 rework: the breath used to be highpassed
+     * white noise, which sounds like static hiss. It is now heavily
+     * lowpassed (one-pole alpha 0.08, brown/pink-ish) so it reads as
+     * soft breath, the envelope has slow attack/release, and a gate
+     * keeps it fully out of silence gaps. Levels were also cut ~40%
+     * at the call sites.
      */
     private fun whisperify(x: FloatArray, alpha: Float, noiseLevel: Float) {
         var lp = 0f                 // lowpassed signal state
         var env = 0f                // smoothed |signal| envelope
-        var noiseLp = 0f            // lowpassed noise (for highpass-ish)
+        var noiseLp = 0f            // heavily lowpassed (brown-ish) noise
         var seed = 0x2545F491       // deterministic LCG, no allocation
         for (i in x.indices) {
             val input = x[i]
             lp += alpha * (input - lp)
-            env += 0.002f * (kotlin.math.abs(input) - env)
+            // Slow attack (~40ms) / slower release (~200ms) at 24kHz so
+            // the breath swells and fades instead of chattering.
+            val target = kotlin.math.abs(input)
+            env += (if (target > env) 0.001f else 0.0002f) * (target - env)
             seed = seed * 1103515245 + 12345
             val white = ((seed ushr 16) and 0x7FFF) / 16384f - 1f
-            noiseLp += 0.25f * (white - noiseLp)
-            val breath = (white - noiseLp) * env * noiseLevel
+            noiseLp += 0.08f * (white - noiseLp)
+            // Gate: no breath at all once the voice falls silent.
+            val gate = (env / (env + 0.02f)).let { it * it }
+            // x3 restores the level the heavy lowpass removed, while
+            // keeping the spectrum soft (no hiss band left).
+            val breath = noiseLp * 3f * env * gate * noiseLevel
             var v = lp + breath
             if (v > 0.95f) v = 0.95f + (v - 0.95f) / (1f + (v - 0.95f) * 4f)
             else if (v < -0.95f) v = -0.95f + (v + 0.95f) / (1f - (v + 0.95f) * 4f)
             x[i] = v.coerceIn(-1f, 1f)
         }
+    }
+
+    /**
+     * Raised-cosine fade in/out (default 8ms) on one generated segment
+     * so segment boundaries cannot click/pop when concatenated with
+     * the silence gaps. Applied to every preset including 平静.
+     */
+    private fun fadeSegmentEdges(x: FloatArray, sampleRate: Int) {
+        val fade = minOf((sampleRate * 0.008f).toInt(), x.size / 2)
+        if (fade <= 0) return
+        for (i in 0 until fade) {
+            val g = 0.5f - 0.5f * kotlin.math.cos(
+                Math.PI.toFloat() * i / fade)
+            x[i] *= g
+            x[x.size - 1 - i] *= g
+        }
+    }
+
+    /**
+     * Final polish for the whole buffer before MP3 encoding, all
+     * presets: DC block (removes offset thumps/buzz), gentle one-pole
+     * lowpass at ~9kHz (takes the fizz off the top without dulling
+     * the voice), peak ceiling 0.92 (only ever turns down, so quiet
+     * presets like 偷摸 stay quiet), and 8ms overall fades.
+     */
+    private fun polishAudio(x: FloatArray, sampleRate: Int) {
+        if (x.isEmpty()) return
+        var prevIn = 0f
+        var prevOut = 0f
+        var lp = 0f
+        // alpha for ~9kHz one-pole at this sample rate.
+        val alpha = 1f - kotlin.math.exp(
+            -2f * Math.PI.toFloat() * 9000f / sampleRate)
+        var peak = 0f
+        for (i in x.indices) {
+            val input = x[i]
+            // DC blocker, pole 0.995 (~19Hz at 24kHz).
+            val blocked = input - prevIn + 0.995f * prevOut
+            prevIn = input
+            prevOut = blocked
+            lp += alpha * (blocked - lp)
+            x[i] = lp
+            val a = kotlin.math.abs(lp)
+            if (a > peak) peak = a
+        }
+        if (peak > 0.92f) {
+            val scale = 0.92f / peak
+            for (i in x.indices) x[i] *= scale
+        }
+        fadeSegmentEdges(x, sampleRate)
     }
 
     /** Insert [name] at the cursor in the 文案 input, replacing any
@@ -2135,13 +2326,19 @@ class MainActivity : ComponentActivity() {
                                 repeat(sampleRate / 4) { all.add(0f) }
                             }
                             // DSP per segment so mixed emotions each get
-                            // their own pitch/gain/whisper treatment.
-                            for (s in applyEmotionAudio(
-                                audio.samples, job.emotion)) all.add(s)
+                            // their own pitch/gain/whisper treatment;
+                            // edge fades stop boundary clicks.
+                            val segment = applyEmotionAudio(
+                                audio.samples, job.emotion)
+                            fadeSegmentEdges(segment, sampleRate)
+                            for (s in segment) all.add(s)
                         }
                     }
                 }
                 val samples = FloatArray(all.size) { all[it] }
+                // DC block + gentle top-end lowpass + peak ceiling +
+                // edge fades: the anti-电流音 final chain.
+                polishAudio(samples, sampleRate)
                 setStatus("配音生成好了，正在转成 MP3…")
                 val outFile = File(cacheDir, "last.mp3")
                 Mp3Encoder.encode(samples, sampleRate, outFile)
@@ -2289,7 +2486,9 @@ class MainActivity : ComponentActivity() {
                 val o = arr.optJSONObject(i) ?: continue
                 val path = o.optString("path")
                 if (path.isNotEmpty() && File(path).exists()) {
-                    custom.add(Voice(o.optString("name"), path, o.optString("text"), o.optString("avatar")))
+                    custom.add(Voice(
+                        o.optString("name"), path, o.optString("text"),
+                        o.optString("avatar"), o.optString("emotion")))
                 }
             }
         } catch (e: Exception) { /* ignore */ }
@@ -2499,10 +2698,114 @@ class MainActivity : ComponentActivity() {
         avatarFile: File? = null,
     ) = showVoiceSheet(video.author, wav, heardText, statusView, avatarFile)
 
+    /**
+     * Rough emotion guess for a clone reference WAV (24kHz mono):
+     * loudness (RMS), pitch (autocorrelation F0 + its variation),
+     * speech rate (ASR chars / voiced seconds), breathiness
+     * (high-frequency energy ratio) and volume dynamics (frame-RMS
+     * variation). Coarse rules only — shown as 分析情绪 in the add
+     * sheet and stored on the voice; generation stays tag/default
+     * controlled, never forced by this.
+     */
+    private fun analyzeEmotion(wav: File, text: String): String {
+        return try {
+            val x = parseWav(wav.absolutePath)
+            if (x.size < 24000 / 2) return "平静"
+            val sr = 24000
+            var sumSq = 0.0
+            var diffSq = 0.0
+            for (i in x.indices) {
+                sumSq += x[i].toDouble() * x[i]
+                if (i > 0) {
+                    val d = (x[i] - x[i - 1]).toDouble()
+                    diffSq += d * d
+                }
+            }
+            val rms = kotlin.math.sqrt(sumSq / x.size)
+            // High-frequency energy share: breathy/whispery voices and
+            // fricative-heavy loud voices score high.
+            val hfRatio = if (sumSq > 0) diffSq / (4.0 * sumSq) else 0.0
+            // Frame stats (25ms frames): voiced ratio + volume dynamics.
+            val frame = sr / 40
+            val frameRms = mutableListOf<Double>()
+            var i = 0
+            while (i + frame <= x.size) {
+                var acc = 0.0
+                for (j in i until i + frame) acc += x[j].toDouble() * x[j]
+                frameRms.add(kotlin.math.sqrt(acc / frame))
+                i += frame
+            }
+            val voiced = frameRms.filter { it > 0.02 }
+            val voicedSeconds = voiced.size * frame.toDouble() / sr
+            val meanVoiced = if (voiced.isEmpty()) rms
+                else voiced.average()
+            val dynamics = if (voiced.size > 2 && meanVoiced > 0) {
+                val varSum = voiced.sumOf {
+                    (it - meanVoiced) * (it - meanVoiced)
+                } / voiced.size
+                kotlin.math.sqrt(varSum) / meanVoiced
+            } else 0.0
+            // Speech rate from the ASR transcript.
+            val chars = text.count { it.isLetterOrDigit() }
+            val rate = if (voicedSeconds > 0.5) chars / voicedSeconds
+                else 3.5
+            // F0 by autocorrelation on a few loud frames (80–400Hz).
+            val f0s = mutableListOf<Double>()
+            val loudFrames = frameRms.indices
+                .sortedByDescending { frameRms[it] }.take(6)
+            for (fi in loudFrames) {
+                val start = fi * frame
+                val len = minOf(frame * 2, x.size - start)
+                if (len < sr / 80) continue
+                var bestLag = -1
+                var bestCorr = 0.0
+                var energy = 0.0
+                for (j in 0 until len) {
+                    energy += x[start + j].toDouble() * x[start + j]
+                }
+                if (energy <= 0) continue
+                for (lag in sr / 400..sr / 80) {
+                    var corr = 0.0
+                    for (j in 0 until len - lag) {
+                        corr += x[start + j].toDouble() *
+                            x[start + j + lag]
+                    }
+                    corr /= energy
+                    if (corr > bestCorr) { bestCorr = corr; bestLag = lag }
+                }
+                if (bestLag > 0 && bestCorr > 0.35) {
+                    f0s.add(sr.toDouble() / bestLag)
+                }
+            }
+            val f0 = if (f0s.isEmpty()) 160.0 else f0s.sorted()[f0s.size / 2]
+            val f0Var = if (f0s.size > 2) {
+                val m = f0s.average()
+                kotlin.math.sqrt(f0s.sumOf { (it - m) * (it - m) } /
+                    f0s.size) / m
+            } else 0.0
+            when {
+                // Very quiet + breathy: secretive / whisper.
+                rms < 0.035 && hfRatio > 0.10 -> "偷摸"
+                rms < 0.055 && hfRatio > 0.16 -> "低语"
+                // Loud, fast, pitch jumping: excited; loud+harsh: angry.
+                rms > 0.13 && rate > 5.0 && f0Var > 0.10 -> "兴奋"
+                rms > 0.16 && hfRatio > 0.13 && dynamics > 0.55 -> "生气"
+                rms > 0.10 && rate > 4.6 -> "开心"
+                // Slow and soft: resting; slow, low, flat: sad.
+                rate < 2.6 && rms < 0.09 -> "休息"
+                rate < 3.1 && f0 < 150 && dynamics < 0.45 -> "难过"
+                else -> "平静"
+            }
+        } catch (e: Exception) {
+            "平静"
+        }
+    }
+
     private fun showVoiceSheet(
         defaultName: String, wav: File, heardText: String, statusView: TextView,
         avatarFile: File? = null,
     ) {
+        val analyzedEmotion = analyzeEmotion(wav, heardText)
         val green = accentColor()
         val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
         val nameInput = EditText(this).apply {
@@ -2543,6 +2846,10 @@ class MainActivity : ComponentActivity() {
         content.addView(label("提取声音克隆", 24f, bold = true).apply { setPadding(0, dp(18), 0, 0) })
         content.addView(label("已自动识别出说的话，参考文字可修改；请确认你有权使用这个声音。",
             14f, color = subColor()).apply { setPadding(0, dp(8), 0, 0) })
+        content.addView(label("分析情绪：$analyzedEmotion",
+            14f, bold = true, color = green).apply {
+            setPadding(0, dp(10), 0, 0)
+        })
         content.addView(label("音色名字", 13f, color = subColor()).apply { setPadding(0, dp(18), 0, dp(8)) })
         content.addView(nameInput, LinearLayout.LayoutParams(-1, -2))
         content.addView(label("参考文字（识别结果）", 13f, color = subColor()).apply { setPadding(0, dp(16), 0, dp(8)) })
@@ -2570,6 +2877,7 @@ class MainActivity : ComponentActivity() {
                     put("name", name)
                     put("path", wav.absolutePath)
                     put("text", refText)
+                    put("emotion", analyzedEmotion)
                     if (avatarFile != null) put("avatar", avatarFile.absolutePath)
                 })
                 // New voice becomes the selected one right away.
@@ -2872,6 +3180,9 @@ class MainActivity : ComponentActivity() {
                             put("name", o.optString("name"))
                             put("text", o.optString("text"))
                             put("file", entry)
+                            if (o.optString("emotion").isNotEmpty()) {
+                                put("emotion", o.optString("emotion"))
+                            }
                             if (avatarEntry.isNotEmpty()) put("avatar", avatarEntry)
                         })
                         voiceFiles.add(entry to f)
@@ -3063,6 +3374,9 @@ class MainActivity : ComponentActivity() {
                     } else null
                     existing.put(JSONObject().apply {
                         put("name", name); put("path", dest.absolutePath); put("text", text)
+                        if (o.optString("emotion").isNotEmpty()) {
+                            put("emotion", o.optString("emotion"))
+                        }
                         if (avatarDest != null) put("avatar", avatarDest.absolutePath)
                     })
                     existingKeys.add(name + "\u0000" + text)
@@ -3437,7 +3751,10 @@ class MainActivity : ComponentActivity() {
         private const val UPDATE_API_URL =
             "https://api.github.com/repos/510790312-qq/bodle-voice/releases/latest"
 
-        private data class Voice(val name: String, val assetPath: String, val referenceText: String, val avatarPath: String = "")
+        private data class Voice(
+            val name: String, val assetPath: String, val referenceText: String,
+            val avatarPath: String = "", val emotion: String = "",
+        )
 
         // Bundled voices: Bodle's own recording, plus guest voices
         // (all used with permission).
