@@ -119,9 +119,12 @@ class MainActivity : ComponentActivity() {
     private val liquidGlassState = mutableStateOf(true)
     private var selectedVoiceIndex = 0
     private var qualitySteps = 8
-    // 情绪预设：0 平静（默认）/ 1 开心 / 2 难过 / 3 生气 / 4 偷摸
+    // 情绪预设：0 平静（默认）/ 1 开心 / 2 兴奋 / 3 笑声 / 4 难过 /
+    // 5 生气 / 6 偷摸 / 7 低语 / 8 休息
     private var emotionPreset = 0
-    private val emotionNames = listOf("平静", "开心", "难过", "生气", "偷摸")
+    private val emotionNames = listOf(
+        "平静", "开心", "兴奋", "笑声", "难过", "生气", "偷摸", "低语", "休息")
+    private var emotionValueLabel: TextView? = null
     private var speed = 1.0f
     private var restoredSpeed: Float? = null
     private var darkMode = true
@@ -160,7 +163,19 @@ class MainActivity : ComponentActivity() {
         selectedVoiceIndex = p.getInt("selected_voice", 0)
             .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
         qualitySteps = if (p.getInt("quality_steps", 8) == 4) 4 else 8
-        emotionPreset = p.getInt("emotion_preset", 0).coerceIn(0, 4)
+        // v1.3.6 inserts 兴奋/笑声 before 难过 and appends 低语/休息.
+        // Migrate a pre-1.3.6 saved index once so the selected emotion
+        // itself (not just its old numeric position) is preserved.
+        emotionPreset = if (p.getInt("emotion_preset_order", 1) >= 2) {
+            p.getInt("emotion_preset", 0).coerceIn(0, 8)
+        } else {
+            val migrated = when (p.getInt("emotion_preset", 0).coerceIn(0, 4)) {
+                0 -> 0; 1 -> 1; 2 -> 4; 3 -> 5; else -> 6
+            }
+            p.edit().putInt("emotion_preset", migrated)
+                .putInt("emotion_preset_order", 2).apply()
+            migrated
+        }
         if (savedInstanceState != null) {
             restoredInput = savedInstanceState.getString("input")
             restoredStatus = savedInstanceState.getString("status")
@@ -168,7 +183,7 @@ class MainActivity : ComponentActivity() {
             selectedVoiceIndex = savedInstanceState.getInt("voice", selectedVoiceIndex)
                 .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
             qualitySteps = if (savedInstanceState.getInt("steps", qualitySteps) == 4) 4 else 8
-            emotionPreset = savedInstanceState.getInt("emotion", emotionPreset).coerceIn(0, 4)
+            emotionPreset = savedInstanceState.getInt("emotion", emotionPreset).coerceIn(0, 8)
             restoredSpeed = savedInstanceState.getFloat("speed", 1.0f)
             speed = restoredSpeed ?: 1.0f
             currentPage = savedInstanceState.getInt("page", 2)
@@ -325,15 +340,14 @@ class MainActivity : ComponentActivity() {
 
     /**
      * Sliding capsule toggle (single custom view, see CapsuleToggleView):
-     * tap a side or drag the pill. Unselected label is gray-white in
-     * dark mode (gray-black in light) per user preference.
+     * tap a side or drag the pill. Unselected label is medium gray
+     * (#8A8A93, readable in both modes); selected stays white.
      */
     private fun capsuleToggle(
         left: String, right: String, selected: Int,
         onSelect: (Int) -> Unit, onSettled: ((Int) -> Unit)? = null,
     ): CapsuleToggleView {
-        val unselected = if (darkMode) Color.parseColor("#C9C9CF")
-            else Color.parseColor("#5A5A63")
+        val unselected = Color.parseColor("#8A8A93")
         return CapsuleToggleView(
             this, left, right, selected,
             trackColor = if (darkMode) Color.parseColor("#232327") else Color.parseColor("#E9E9EF"),
@@ -349,25 +363,85 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Multi-option sliding capsule (e.g. 5 emotion presets). */
-    private fun capsuleToggleMulti(
-        options: List<String>, selected: Int, onSelect: (Int) -> Unit,
-    ): CapsuleToggleView {
-        val unselected = if (darkMode) Color.parseColor("#C9C9CF")
-            else Color.parseColor("#5A5A63")
-        return CapsuleToggleView(
-            this, options, selected,
-            trackColor = if (darkMode) Color.parseColor("#232327") else Color.parseColor("#E9E9EF"),
-            strokeColor = strokeColor(),
-            pillColor = accentColor(),
-            selectedTextColor = Color.WHITE,
-            unselectedTextColor = unselected,
-            onSelect = onSelect,
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply {
-                topMargin = dp(8); bottomMargin = dp(14)
+
+    /**
+     * Emotion picker in the unified bottom-sheet template: nine plain
+     * selectable rows (no capsule / button group), selected row in the
+     * accent colour with a check mark. Tapping a row saves and closes.
+     */
+    private fun showEmotionPicker() {
+        val accent = accentColor()
+        val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(sheetBg, 28, strokeColor())
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+        }
+        content.addView(label("选择情绪", 24f, bold = true))
+        content.addView(label("生成时自动调整语气、语速和声音质感。",
+            14f, color = subColor()).apply { setPadding(0, dp(8), 0, dp(14)) })
+        lateinit var dialog: android.app.Dialog
+        emotionNames.forEachIndexed { index, name ->
+            val selected = index == emotionPreset
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = if (selected) rounded(
+                    Color.argb(32, Color.red(accent), Color.green(accent),
+                        Color.blue(accent)), 20)
+                else null
+                setPadding(dp(16), 0, dp(16), 0)
+                isClickable = true
+                isFocusable = true
+                contentDescription = "情绪：$name"
+                setOnClickListener {
+                    emotionPreset = index
+                    prefs().edit().putInt("emotion_preset", index)
+                        .putInt("emotion_preset_order", 2).apply()
+                    emotionValueLabel?.text = "$name  ›"
+                    dialog.dismiss()
+                }
+            }
+            row.addView(label(name, 17f, bold = selected,
+                color = if (selected) accent
+                    else if (darkMode) Color.parseColor("#C9C9CF")
+                    else Color.parseColor("#5A5A63")),
+                LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(label(if (selected) "✓" else "", 20f,
+                bold = true, color = accent))
+            content.addView(row, LinearLayout.LayoutParams(-1, dp(48)))
+            if (index < emotionNames.lastIndex) {
+                content.addView(View(this).apply {
+                    setBackgroundColor(strokeColor())
+                }, LinearLayout.LayoutParams(-1, dp(1)).apply {
+                    leftMargin = dp(16); rightMargin = dp(16)
+                })
             }
         }
+        content.addView(Button(this).apply {
+            text = "取消"
+            textSize = 16f
+            setTextColor(textColor())
+            background = rounded(
+                if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
+                28, strokeColor())
+            stateListAnimator = null
+            setOnClickListener { dialog.dismiss() }
+        }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(16) })
+        dialog = android.app.Dialog(this).apply {
+            setContentView(content)
+            window?.apply {
+                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                setGravity(Gravity.BOTTOM)
+                setLayout(
+                    (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                )
+                attributes = attributes.apply { y = dp(18) }
+                setDimAmount(0.72f)
+            }
+        }
+        dialog.show()
     }
 
     private fun divider(): View = View(this).apply {
@@ -572,10 +646,27 @@ class MainActivity : ComponentActivity() {
             prefs().edit().putInt("quality_steps", qualitySteps).apply()
         }))
         optionCard.addView(label("情绪", 16f, bold = true))
-        optionCard.addView(capsuleToggleMulti(emotionNames, emotionPreset) { index ->
-            emotionPreset = index
-            prefs().edit().putInt("emotion_preset", index).apply()
-        })
+        val emotionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(innerColor(), 24, strokeColor())
+            setPadding(dp(16), 0, dp(16), 0)
+            layoutParams = LinearLayout.LayoutParams(-1, dp(56)).apply {
+                topMargin = dp(8); bottomMargin = dp(14)
+            }
+            isClickable = true
+            isFocusable = true
+            contentDescription = "选择情绪"
+            setOnClickListener { showEmotionPicker() }
+        }
+        emotionRow.addView(label("当前情绪", 16f),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        emotionValueLabel = label(
+            "${emotionNames[emotionPreset]}  ›", 16f, bold = true,
+            color = if (darkMode) Color.parseColor("#C9C9CF")
+                else Color.parseColor("#5A5A63"))
+        emotionRow.addView(emotionValueLabel)
+        optionCard.addView(emotionRow)
         val speedTitleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1754,17 +1845,30 @@ class MainActivity : ComponentActivity() {
     // ZipVoice has no emotion switch; presets combine punctuation prosody
     // injection, a speed multiplier, and pitch/gain post-processing.
     // Preset 0 （平静） is a strict no-op everywhere.
-    private fun emotionText(chunk: String, preset: Int): String {
+    private fun emotionText(
+        chunk: String,
+        preset: Int,
+        isFirst: Boolean = true,
+        isLast: Boolean = true,
+        hasLaughter: Boolean = false,
+    ): String {
         if (preset == 0) return chunk
         var s = chunk.trimEnd()
         if (s.isEmpty()) return chunk
         val question = s.endsWith("？") || s.endsWith("?")
         s = when (preset) {
-            1 -> s.replace("。", "！").replace("!", "！")
+            // 开心 / 笑声： bright single exclamation endings.
+            1, 3 -> s.replace("。", "！").replace("!", "！")
                 .replace(Regex("！{2,}"), "！")
-            2 -> s.replace("。", "…").replace("！", "…").replace("!", "…")
+            // 兴奋 / 生气： stronger double-exclamation endings.
+            2, 5 -> s.replace("。", "！！")
+                .replace(Regex("(?<!！)！(?!！)"), "！！")
+                .replace("!", "！！")
+                .replace(Regex("！{3,}"), "！！")
+            // 难过 / 低语： trailing-off endings.
+            4, 7 -> s.replace("。", "…").replace("！", "…").replace("!", "…")
                 .replace(Regex("…{2,}"), "…")
-            4 -> {
+            6 -> {
                 // 偷摸： hushed endings + slight pauses after commas in
                 // longer sentences, like whispering so nobody hears.
                 var t = s.replace("。", "…").replace("！", "…").replace("!", "…")
@@ -1773,28 +1877,50 @@ class MainActivity : ComponentActivity() {
                     .replace(Regex("…{2,}"), "…")
                 t
             }
-            else -> s.replace("。", "！！")
-                .replace(Regex("(?<!！)！(?!！)"), "！！")
-                .replace("!", "！！")
-                .replace(Regex("！{3,}"), "！！")
+            // 休息： keep calm full stops, soften exclamations to ….
+            8 -> s.replace("！", "…").replace("!", "…")
+                .replace(Regex("…{2,}"), "…")
+            else -> s
         }
         if (!question) {
-            val suffix = when (preset) { 1 -> "！"; 2, 4 -> "…"; else -> "！！" }
+            val suffix = when (preset) {
+                1, 3 -> "！"; 2, 5 -> "！！"; 4, 6, 7, 8 -> "…"; else -> ""
+            }
             // Drop a trailing soft punctuation so the ending lands cleanly.
             s = s.trimEnd('，', ',', '、', '；', ';', '：', ':')
-            if (!s.endsWith(suffix)) s += suffix
+            // 休息 may legitimately end with 。; don't force … after it.
+            val alreadyEnded = s.endsWith(suffix) ||
+                (preset == 8 && s.endsWith("。"))
+            if (suffix.isNotEmpty() && !alreadyEnded) s += suffix
+        }
+        if (preset == 3 && !hasLaughter) {
+            // Laugh only around the whole passage, not every chunk.
+            if (isFirst) s = "哈哈哈，$s"
+            if (isLast) s = if (s.endsWith("？") || s.endsWith("?")) {
+                s + "哈哈！"
+            } else {
+                s.trimEnd('！', '!') + "，哈哈！"
+            }
         }
         return s
     }
 
-    private fun emotionSpeedMultiplier(preset: Int): Float =
-        when (preset) { 1 -> 1.08f; 2 -> 0.88f; 3 -> 1.05f; 4 -> 0.88f; else -> 1.0f }
+    private fun emotionSpeedMultiplier(preset: Int): Float = when (preset) {
+        1 -> 1.08f; 2 -> 1.15f; 3 -> 1.05f; 4 -> 0.88f; 5 -> 1.05f
+        6 -> 0.88f; 7 -> 0.90f; 8 -> 0.82f; else -> 1.0f
+    }
 
     /** Pitch shift by linear-interpolation resampling + gain/soft-clip. */
     private fun applyEmotionAudio(samples: FloatArray, preset: Int): FloatArray {
         if (preset == 0 || samples.isEmpty()) return samples
-        val pitch = when (preset) { 1 -> 1.06f; 2 -> 0.94f; 3 -> 1.03f; 4 -> 0.95f; else -> 1.0f }
-        val gain = when (preset) { 1, 3 -> 1.1f; 2 -> 0.9f; 4 -> 0.32f; else -> 1.0f }
+        val pitch = when (preset) {
+            1 -> 1.06f; 2 -> 1.10f; 3 -> 1.08f; 4 -> 0.94f; 5 -> 1.03f
+            6 -> 0.95f; 7 -> 0.98f; 8 -> 0.93f; else -> 1.0f
+        }
+        val gain = when (preset) {
+            1, 3, 5 -> 1.1f; 2 -> 1.15f; 4 -> 0.9f; 6 -> 0.32f
+            7 -> 0.45f; 8 -> 0.85f; else -> 1.0f
+        }
         val outSize = (samples.size / pitch).toInt().coerceAtLeast(1)
         val out = FloatArray(outSize)
         for (i in 0 until outSize) {
@@ -1809,18 +1935,23 @@ class MainActivity : ComponentActivity() {
             else if (v < -0.95f) v = -0.95f + (v + 0.95f) / (1f - (v + 0.95f) * 4f)
             out[i] = v.coerceIn(-1f, 1f)
         }
-        if (preset == 4) whisperify(out)
+        when (preset) {
+            // 偷摸： most muffled/quiet; 低语： breathier, less muffled;
+            // 休息： gentle lowpass only, no added breath noise.
+            6 -> whisperify(out, alpha = 0.22f, noiseLevel = 0.30f)
+            7 -> whisperify(out, alpha = 0.30f, noiseLevel = 0.38f)
+            8 -> whisperify(out, alpha = 0.60f, noiseLevel = 0f)
+        }
         return out
     }
 
     /**
-     * 偷摸 whisper-ify in place: one-pole lowpass muffles the voice,
-     * breath noise shaped by the signal envelope is mixed in at a low
-     * level for a hushed, secretive feel. Still intelligible.
+     * Whisper-ify in place: one-pole lowpass muffles the voice and
+     * breath noise shaped by the signal envelope is mixed in. 偷摸 uses
+     * alpha 0.22 / noise 0.30, 低语 alpha 0.30 / noise 0.38, and 休息
+     * alpha 0.60 with no noise. Still intelligible.
      */
-    private fun whisperify(x: FloatArray) {
-        val alpha = 0.22f          // lowpass coefficient (muffle)
-        val noiseLevel = 0.30f     // breath noise relative to envelope
+    private fun whisperify(x: FloatArray, alpha: Float, noiseLevel: Float) {
         var lp = 0f                 // lowpassed signal state
         var env = 0f                // smoothed |signal| envelope
         var noiseLp = 0f            // lowpassed noise (for highpass-ish)
@@ -1870,6 +2001,7 @@ class MainActivity : ComponentActivity() {
                 val ref = readReferenceWav(voice.assetPath)
                 val all = ArrayList<Float>()
                 var sampleRate = engine.sampleRate()
+                val hasLaughter = chunks.any { it.contains('哈') }
                 chunks.forEachIndexed { index, chunk ->
                     val emoTag = if (emotion != 0) "（${emotionNames[emotion]}）" else ""
                     setStatus("正在生成第 ${index + 1}/${chunks.size} 段$emoTag…\n「${chunk.take(40)}」")
@@ -1881,7 +2013,13 @@ class MainActivity : ComponentActivity() {
                         referenceText = voice.referenceText,
                         numSteps = steps,
                     )
-                    val audio = engine.generateWithConfig(emotionText(chunk, emotion), gen)
+                    val audio = engine.generateWithConfig(
+                        emotionText(
+                            chunk, emotion,
+                            isFirst = index == 0,
+                            isLast = index == chunks.lastIndex,
+                            hasLaughter = hasLaughter,
+                        ), gen)
                     sampleRate = audio.sampleRate
                     if (all.isNotEmpty()) {
                         repeat(sampleRate / 4) { all.add(0f) } // 0.25s pause
