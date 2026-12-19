@@ -53,6 +53,9 @@ class CapsuleToggleView(
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
         textSize = dp(16f)
+        // Selected label is white (user preference); soft shadow keeps it
+        // readable on bright accent pills.
+        setShadowLayer(dp(2f), 0f, dp(1f), Color.argb(110, 0, 0, 0))
     }
 
     init {

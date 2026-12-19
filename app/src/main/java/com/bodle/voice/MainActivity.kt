@@ -119,6 +119,9 @@ class MainActivity : ComponentActivity() {
     private val liquidGlassState = mutableStateOf(true)
     private var selectedVoiceIndex = 0
     private var qualitySteps = 8
+    // 情绪预设：0 平静（默认）/ 1 开心 / 2 难过 / 3 生气
+    private var emotionPreset = 0
+    private val emotionNames = listOf("平静", "开心", "难过", "生气")
     private var speed = 1.0f
     private var restoredSpeed: Float? = null
     private var darkMode = true
@@ -157,6 +160,7 @@ class MainActivity : ComponentActivity() {
         selectedVoiceIndex = p.getInt("selected_voice", 0)
             .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
         qualitySteps = if (p.getInt("quality_steps", 8) == 4) 4 else 8
+        emotionPreset = p.getInt("emotion_preset", 0).coerceIn(0, 3)
         if (savedInstanceState != null) {
             restoredInput = savedInstanceState.getString("input")
             restoredStatus = savedInstanceState.getString("status")
@@ -164,6 +168,7 @@ class MainActivity : ComponentActivity() {
             selectedVoiceIndex = savedInstanceState.getInt("voice", selectedVoiceIndex)
                 .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
             qualitySteps = if (savedInstanceState.getInt("steps", qualitySteps) == 4) 4 else 8
+            emotionPreset = savedInstanceState.getInt("emotion", emotionPreset).coerceIn(0, 3)
             restoredSpeed = savedInstanceState.getFloat("speed", 1.0f)
             speed = restoredSpeed ?: 1.0f
             currentPage = savedInstanceState.getInt("page", 2)
@@ -186,6 +191,7 @@ class MainActivity : ComponentActivity() {
         outState.putString("last_file", lastFile?.absolutePath)
         outState.putInt("voice", selectedVoiceIndex)
         outState.putInt("steps", qualitySteps)
+        outState.putInt("emotion", emotionPreset)
         outState.putFloat("speed", speed)
         outState.putInt("page", currentPage)
     }
@@ -252,16 +258,25 @@ class MainActivity : ComponentActivity() {
         elevation = dp(2).toFloat()
     }
 
-    private fun styleSegment(tv: TextView, selected: Boolean) {
+    private fun styleSegment(tv: TextView, selected: Boolean, accent: Boolean = false) {
         tv.background = if (selected) {
-            rounded(if (darkMode) Color.parseColor("#4A4A50") else Color.WHITE, 20,
+            if (accent) rounded(accentColor(), 20)
+            else rounded(if (darkMode) Color.parseColor("#4A4A50") else Color.WHITE, 20,
                 if (darkMode) Color.parseColor("#5C5C63") else strokeColor())
         } else null
-        tv.setTextColor(if (selected) textColor() else subColor())
+        tv.setTextColor(when {
+            selected && accent -> Color.WHITE
+            selected -> textColor()
+            else -> subColor()
+        })
         tv.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        // White selected label on a bright accent pill needs a soft shadow.
+        if (selected && accent) tv.setShadowLayer(dp(2).toFloat(), 0f, dp(1).toFloat(),
+            Color.argb(110, 0, 0, 0))
+        else tv.setShadowLayer(0f, 0f, 0f, 0)
     }
 
-    private fun segmented(options: List<String>, selected: Int, onSelect: (Int) -> Unit): LinearLayout {
+    private fun segmented(options: List<String>, selected: Int, accentSelected: Boolean = false, onSelect: (Int) -> Unit): LinearLayout {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = rounded(if (darkMode) Color.parseColor("#232327") else Color.parseColor("#E9E9EF"), 24, strokeColor())
@@ -269,7 +284,7 @@ class MainActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(14) }
         }
         val buttons = mutableListOf<TextView>()
-        fun refresh(sel: Int) { buttons.forEachIndexed { i, tv -> styleSegment(tv, i == sel) } }
+        fun refresh(sel: Int) { buttons.forEachIndexed { i, tv -> styleSegment(tv, i == sel, accentSelected) } }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         options.forEachIndexed { index, option ->
             val tv = TextView(this).apply {
@@ -324,7 +339,7 @@ class MainActivity : ComponentActivity() {
             trackColor = if (darkMode) Color.parseColor("#232327") else Color.parseColor("#E9E9EF"),
             strokeColor = strokeColor(),
             pillColor = accentColor(),
-            selectedTextColor = onAccentColor(),
+            selectedTextColor = Color.WHITE,
             unselectedTextColor = unselected,
             onSelect = onSelect, onSettled = onSettled,
         ).apply {
@@ -535,6 +550,11 @@ class MainActivity : ComponentActivity() {
             qualitySteps = if (index == 0) 4 else 8
             prefs().edit().putInt("quality_steps", qualitySteps).apply()
         }))
+        optionCard.addView(label("情绪", 16f, bold = true))
+        optionCard.addView(segmented(emotionNames, emotionPreset, accentSelected = true) { index ->
+            emotionPreset = index
+            prefs().edit().putInt("emotion_preset", index).apply()
+        })
         val speedTitleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1709,6 +1729,59 @@ class MainActivity : ComponentActivity() {
         return chunks
     }
 
+    // ---------------------------------------------------------- 情绪预设
+    // ZipVoice has no emotion switch; presets combine punctuation prosody
+    // injection, a speed multiplier, and pitch/gain post-processing.
+    // Preset 0 （平静） is a strict no-op everywhere.
+    private fun emotionText(chunk: String, preset: Int): String {
+        if (preset == 0) return chunk
+        var s = chunk.trimEnd()
+        if (s.isEmpty()) return chunk
+        val question = s.endsWith("？") || s.endsWith("?")
+        s = when (preset) {
+            1 -> s.replace("。", "！").replace("!", "！")
+                .replace(Regex("！{2,}"), "！")
+            2 -> s.replace("。", "…").replace("！", "…").replace("!", "…")
+                .replace(Regex("…{2,}"), "…")
+            else -> s.replace("。", "！！")
+                .replace(Regex("(?<!！)！(?!！)"), "！！")
+                .replace("!", "！！")
+                .replace(Regex("！{3,}"), "！！")
+        }
+        if (!question) {
+            val suffix = when (preset) { 1 -> "！"; 2 -> "…"; else -> "！！" }
+            // Drop a trailing soft punctuation so the ending lands cleanly.
+            s = s.trimEnd('，', ',', '、', '；', ';', '：', ':')
+            if (!s.endsWith(suffix)) s += suffix
+        }
+        return s
+    }
+
+    private fun emotionSpeedMultiplier(preset: Int): Float =
+        when (preset) { 1 -> 1.08f; 2 -> 0.88f; 3 -> 1.05f; else -> 1.0f }
+
+    /** Pitch shift by linear-interpolation resampling + gain/soft-clip. */
+    private fun applyEmotionAudio(samples: FloatArray, preset: Int): FloatArray {
+        if (preset == 0 || samples.isEmpty()) return samples
+        val pitch = when (preset) { 1 -> 1.06f; 2 -> 0.94f; 3 -> 1.03f; else -> 1.0f }
+        val gain = when (preset) { 1, 3 -> 1.1f; 2 -> 0.9f; else -> 1.0f }
+        val outSize = (samples.size / pitch).toInt().coerceAtLeast(1)
+        val out = FloatArray(outSize)
+        for (i in 0 until outSize) {
+            val pos = i * pitch
+            val idx = pos.toInt().coerceAtMost(samples.size - 1)
+            val frac = pos - idx
+            val a = samples[idx]
+            val b = if (idx + 1 < samples.size) samples[idx + 1] else a
+            var v = (a + (b - a) * frac) * gain
+            // Soft clip so the extra gain cannot hard-clip.
+            if (v > 0.95f) v = 0.95f + (v - 0.95f) / (1f + (v - 0.95f) * 4f)
+            else if (v < -0.95f) v = -0.95f + (v + 0.95f) / (1f - (v + 0.95f) * 4f)
+            out[i] = v.coerceIn(-1f, 1f)
+        }
+        return out
+    }
+
     private fun onGenerate() {
         if (generating) return
         val text = input.text.toString().trim()
@@ -1718,7 +1791,10 @@ class MainActivity : ComponentActivity() {
         }
         val chunks = splitText(text)
         val steps = qualitySteps
-        val speed = this.speed
+        // Snapshot emotion too; its speed multiplier stacks on the slider
+        // speed for this run only (saved per-voice speed is untouched).
+        val emotion = emotionPreset
+        val speed = (this.speed * emotionSpeedMultiplier(emotion)).coerceIn(0.5f, 1.6f)
         // Snapshot the voice now too: switching voices while generation is
         // queued/running must not change what this run uses.
         val voice = allVoices()[selectedVoiceIndex.coerceIn(0, allVoices().size - 1)]
@@ -1737,7 +1813,8 @@ class MainActivity : ComponentActivity() {
                 val all = ArrayList<Float>()
                 var sampleRate = engine.sampleRate()
                 chunks.forEachIndexed { index, chunk ->
-                    setStatus("正在生成第 ${index + 1}/${chunks.size} 段…\n「${chunk.take(40)}」")
+                    val emoTag = if (emotion != 0) "（${emotionNames[emotion]}）" else ""
+                    setStatus("正在生成第 ${index + 1}/${chunks.size} 段$emoTag…\n「${chunk.take(40)}」")
                     val gen = GenerationConfig(
                         silenceScale = 0.2f,
                         speed = speed,
@@ -1746,14 +1823,14 @@ class MainActivity : ComponentActivity() {
                         referenceText = voice.referenceText,
                         numSteps = steps,
                     )
-                    val audio = engine.generateWithConfig(chunk, gen)
+                    val audio = engine.generateWithConfig(emotionText(chunk, emotion), gen)
                     sampleRate = audio.sampleRate
                     if (all.isNotEmpty()) {
                         repeat(sampleRate / 4) { all.add(0f) } // 0.25s pause
                     }
                     for (s in audio.samples) all.add(s)
                 }
-                val samples = FloatArray(all.size) { all[it] }
+                val samples = applyEmotionAudio(FloatArray(all.size) { all[it] }, emotion)
                 setStatus("配音生成好了，正在转成 MP3…")
                 val outFile = File(cacheDir, "last.mp3")
                 Mp3Encoder.encode(samples, sampleRate, outFile)
@@ -1764,7 +1841,8 @@ class MainActivity : ComponentActivity() {
                     playBtn.isEnabled = true; playBtn.alpha = 1f
                     saveBtn.isEnabled = true; saveBtn.alpha = 1f
                     shareBtn.isEnabled = true; shareBtn.alpha = 1f
-                    setStatus("生成好了：%.1f 秒音频，用了 %d 秒。点播放试听，或保存到下载文件夹。".format(seconds, took))
+                    val emoTag = if (emotion != 0) "（${emotionNames[emotion]}）" else ""
+                    setStatus("生成好了$emoTag：%.1f 秒音频，用了 %d 秒。点播放试听，或保存到下载文件夹。".format(seconds, took))
                 }
             } catch (e: Exception) {
                 setStatus("生成失败：${e.message}\n可以换一段短一点的文字再试。")

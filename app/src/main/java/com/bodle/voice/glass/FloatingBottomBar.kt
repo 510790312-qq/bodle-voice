@@ -152,12 +152,10 @@ fun FloatingBottomBar(
     val isInLightTheme = !isDarkTheme
     val isDark = isDarkTheme
     val accentColor = accent
-    // 液态玻璃关闭但开了模糊时, 底色交给模糊的混合色, 自身保持透明
-    val gaussianBlurBackdrop = if (!isBlurEnabled && isGaussianBlurEnabled) backdrop else null
-    val containerColor = when {
-        gaussianBlurBackdrop != null -> Color.Transparent
-        else -> surfaceContainer.copy(containerAlpha.coerceIn(0.05f, 0.95f))
-    }
+    // 毛玻璃（isBlurEnabled=false）也要有和液态玻璃一样的半透明容器背景：
+    // 之前 gaussian 路径把 containerColor 设成 Transparent，而绘制分支只在
+    // isBlurEnabled 时 drawBackdrop，导致毛玻璃档背景整个消失。
+    val containerColor = surfaceContainer.copy(containerAlpha.coerceIn(0.05f, 0.95f))
 
     val tabsBackdrop = rememberLayerBackdrop()
     val density = LocalDensity.current
@@ -299,18 +297,23 @@ fun FloatingBottomBar(
                     ),
                 )
                 .then(
-                    if (isBlurEnabled && backdrop != null) {
+                    if (backdrop != null && (isBlurEnabled || isGaussianBlurEnabled)) {
                         Modifier.drawBackdrop(
                             backdrop = backdrop,
                             shape = { pillShape },
                             effects = {
                                 padding = maxOf(padding, 40.dp.toPx())
                                 vibrancy()
-                                blur(4.dp.toPx())
-                                lens(
-                                    refractionHeight = 24.dp.toPx(),
-                                    refractionAmount = 24.dp.toPx(),
-                                )
+                                if (isBlurEnabled) {
+                                    blur(4.dp.toPx())
+                                    lens(
+                                        refractionHeight = 24.dp.toPx(),
+                                        refractionAmount = 24.dp.toPx(),
+                                    )
+                                } else {
+                                    // 毛玻璃：大半径高斯模糊，无折射
+                                    blur(18.dp.toPx())
+                                }
                             },
                             highlight = { baseHighlight.value.copy(alpha = 0.75f) },
                             layerBlock = {
