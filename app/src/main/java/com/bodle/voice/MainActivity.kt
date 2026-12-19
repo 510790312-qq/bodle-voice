@@ -119,9 +119,9 @@ class MainActivity : ComponentActivity() {
     private val liquidGlassState = mutableStateOf(true)
     private var selectedVoiceIndex = 0
     private var qualitySteps = 8
-    // 情绪预设：0 平静（默认）/ 1 开心 / 2 难过 / 3 生气
+    // 情绪预设：0 平静（默认）/ 1 开心 / 2 难过 / 3 生气 / 4 偷摸
     private var emotionPreset = 0
-    private val emotionNames = listOf("平静", "开心", "难过", "生气")
+    private val emotionNames = listOf("平静", "开心", "难过", "生气", "偷摸")
     private var speed = 1.0f
     private var restoredSpeed: Float? = null
     private var darkMode = true
@@ -160,7 +160,7 @@ class MainActivity : ComponentActivity() {
         selectedVoiceIndex = p.getInt("selected_voice", 0)
             .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
         qualitySteps = if (p.getInt("quality_steps", 8) == 4) 4 else 8
-        emotionPreset = p.getInt("emotion_preset", 0).coerceIn(0, 3)
+        emotionPreset = p.getInt("emotion_preset", 0).coerceIn(0, 4)
         if (savedInstanceState != null) {
             restoredInput = savedInstanceState.getString("input")
             restoredStatus = savedInstanceState.getString("status")
@@ -168,7 +168,7 @@ class MainActivity : ComponentActivity() {
             selectedVoiceIndex = savedInstanceState.getInt("voice", selectedVoiceIndex)
                 .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
             qualitySteps = if (savedInstanceState.getInt("steps", qualitySteps) == 4) 4 else 8
-            emotionPreset = savedInstanceState.getInt("emotion", emotionPreset).coerceIn(0, 3)
+            emotionPreset = savedInstanceState.getInt("emotion", emotionPreset).coerceIn(0, 4)
             restoredSpeed = savedInstanceState.getFloat("speed", 1.0f)
             speed = restoredSpeed ?: 1.0f
             currentPage = savedInstanceState.getInt("page", 2)
@@ -325,15 +325,15 @@ class MainActivity : ComponentActivity() {
 
     /**
      * Sliding capsule toggle (single custom view, see CapsuleToggleView):
-     * tap a side or drag the pill. Unselected label uses textColor at
-     * 72% alpha for readability on the track.
+     * tap a side or drag the pill. Unselected label is gray-white in
+     * dark mode (gray-black in light) per user preference.
      */
     private fun capsuleToggle(
         left: String, right: String, selected: Int,
         onSelect: (Int) -> Unit, onSettled: ((Int) -> Unit)? = null,
     ): CapsuleToggleView {
-        val unselected = Color.argb(
-            184, Color.red(textColor()), Color.green(textColor()), Color.blue(textColor()))
+        val unselected = if (darkMode) Color.parseColor("#C9C9CF")
+            else Color.parseColor("#5A5A63")
         return CapsuleToggleView(
             this, left, right, selected,
             trackColor = if (darkMode) Color.parseColor("#232327") else Color.parseColor("#E9E9EF"),
@@ -342,6 +342,27 @@ class MainActivity : ComponentActivity() {
             selectedTextColor = Color.WHITE,
             unselectedTextColor = unselected,
             onSelect = onSelect, onSettled = onSettled,
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply {
+                topMargin = dp(8); bottomMargin = dp(14)
+            }
+        }
+    }
+
+    /** Multi-option sliding capsule (e.g. 5 emotion presets). */
+    private fun capsuleToggleMulti(
+        options: List<String>, selected: Int, onSelect: (Int) -> Unit,
+    ): CapsuleToggleView {
+        val unselected = if (darkMode) Color.parseColor("#C9C9CF")
+            else Color.parseColor("#5A5A63")
+        return CapsuleToggleView(
+            this, options, selected,
+            trackColor = if (darkMode) Color.parseColor("#232327") else Color.parseColor("#E9E9EF"),
+            strokeColor = strokeColor(),
+            pillColor = accentColor(),
+            selectedTextColor = Color.WHITE,
+            unselectedTextColor = unselected,
+            onSelect = onSelect,
         ).apply {
             layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply {
                 topMargin = dp(8); bottomMargin = dp(14)
@@ -551,7 +572,7 @@ class MainActivity : ComponentActivity() {
             prefs().edit().putInt("quality_steps", qualitySteps).apply()
         }))
         optionCard.addView(label("情绪", 16f, bold = true))
-        optionCard.addView(segmented(emotionNames, emotionPreset, accentSelected = true) { index ->
+        optionCard.addView(capsuleToggleMulti(emotionNames, emotionPreset) { index ->
             emotionPreset = index
             prefs().edit().putInt("emotion_preset", index).apply()
         })
@@ -1743,13 +1764,22 @@ class MainActivity : ComponentActivity() {
                 .replace(Regex("！{2,}"), "！")
             2 -> s.replace("。", "…").replace("！", "…").replace("!", "…")
                 .replace(Regex("…{2,}"), "…")
+            4 -> {
+                // 偷摸： hushed endings + slight pauses after commas in
+                // longer sentences, like whispering so nobody hears.
+                var t = s.replace("。", "…").replace("！", "…").replace("!", "…")
+                    .replace(Regex("…{2,}"), "…")
+                if (t.length > 14) t = t.replace("，", "，…")
+                    .replace(Regex("…{2,}"), "…")
+                t
+            }
             else -> s.replace("。", "！！")
                 .replace(Regex("(?<!！)！(?!！)"), "！！")
                 .replace("!", "！！")
                 .replace(Regex("！{3,}"), "！！")
         }
         if (!question) {
-            val suffix = when (preset) { 1 -> "！"; 2 -> "…"; else -> "！！" }
+            val suffix = when (preset) { 1 -> "！"; 2, 4 -> "…"; else -> "！！" }
             // Drop a trailing soft punctuation so the ending lands cleanly.
             s = s.trimEnd('，', ',', '、', '；', ';', '：', ':')
             if (!s.endsWith(suffix)) s += suffix
@@ -1758,13 +1788,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun emotionSpeedMultiplier(preset: Int): Float =
-        when (preset) { 1 -> 1.08f; 2 -> 0.88f; 3 -> 1.05f; else -> 1.0f }
+        when (preset) { 1 -> 1.08f; 2 -> 0.88f; 3 -> 1.05f; 4 -> 0.92f; else -> 1.0f }
 
     /** Pitch shift by linear-interpolation resampling + gain/soft-clip. */
     private fun applyEmotionAudio(samples: FloatArray, preset: Int): FloatArray {
         if (preset == 0 || samples.isEmpty()) return samples
-        val pitch = when (preset) { 1 -> 1.06f; 2 -> 0.94f; 3 -> 1.03f; else -> 1.0f }
-        val gain = when (preset) { 1, 3 -> 1.1f; 2 -> 0.9f; else -> 1.0f }
+        val pitch = when (preset) { 1 -> 1.06f; 2 -> 0.94f; 3 -> 1.03f; 4 -> 0.97f; else -> 1.0f }
+        val gain = when (preset) { 1, 3 -> 1.1f; 2 -> 0.9f; 4 -> 0.55f; else -> 1.0f }
         val outSize = (samples.size / pitch).toInt().coerceAtLeast(1)
         val out = FloatArray(outSize)
         for (i in 0 until outSize) {
@@ -1779,7 +1809,35 @@ class MainActivity : ComponentActivity() {
             else if (v < -0.95f) v = -0.95f + (v + 0.95f) / (1f - (v + 0.95f) * 4f)
             out[i] = v.coerceIn(-1f, 1f)
         }
+        if (preset == 4) whisperify(out)
         return out
+    }
+
+    /**
+     * 偷摸 whisper-ify in place: one-pole lowpass muffles the voice,
+     * breath noise shaped by the signal envelope is mixed in at a low
+     * level for a hushed, secretive feel. Still intelligible.
+     */
+    private fun whisperify(x: FloatArray) {
+        val alpha = 0.35f          // lowpass coefficient (muffle)
+        val noiseLevel = 0.18f     // breath noise relative to envelope
+        var lp = 0f                 // lowpassed signal state
+        var env = 0f                // smoothed |signal| envelope
+        var noiseLp = 0f            // lowpassed noise (for highpass-ish)
+        var seed = 0x2545F491       // deterministic LCG, no allocation
+        for (i in x.indices) {
+            val input = x[i]
+            lp += alpha * (input - lp)
+            env += 0.002f * (kotlin.math.abs(input) - env)
+            seed = seed * 1103515245 + 12345
+            val white = ((seed ushr 16) and 0x7FFF) / 16384f - 1f
+            noiseLp += 0.25f * (white - noiseLp)
+            val breath = (white - noiseLp) * env * noiseLevel
+            var v = lp + breath
+            if (v > 0.95f) v = 0.95f + (v - 0.95f) / (1f + (v - 0.95f) * 4f)
+            else if (v < -0.95f) v = -0.95f + (v + 0.95f) / (1f - (v + 0.95f) * 4f)
+            x[i] = v.coerceIn(-1f, 1f)
+        }
     }
 
     private fun onGenerate() {

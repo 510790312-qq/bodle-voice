@@ -23,8 +23,7 @@ import kotlin.math.abs
  */
 class CapsuleToggleView(
     context: Context,
-    private val leftLabel: String,
-    private val rightLabel: String,
+    private val labels: List<String>,
     selected: Int,
     private val trackColor: Int,
     private val strokeColor: Int,
@@ -35,8 +34,17 @@ class CapsuleToggleView(
     private val onSettled: ((Int) -> Unit)? = null,
 ) : View(context) {
 
-    private var current = selected.coerceIn(0, 1)
-    private var fraction = current.toFloat() // 0 = left, 1 = right
+    constructor(
+        context: Context, leftLabel: String, rightLabel: String, selected: Int,
+        trackColor: Int, strokeColor: Int, pillColor: Int,
+        selectedTextColor: Int, unselectedTextColor: Int,
+        onSelect: (Int) -> Unit, onSettled: ((Int) -> Unit)? = null,
+    ) : this(context, listOf(leftLabel, rightLabel), selected, trackColor,
+        strokeColor, pillColor, selectedTextColor, unselectedTextColor,
+        onSelect, onSettled)
+
+    private var current = selected.coerceIn(0, labels.size - 1)
+    private var fraction = current.toFloat() // pill position in slot units
     private var animator: ValueAnimator? = null
     private var downX = 0f
     private var downFraction = 0f
@@ -52,7 +60,7 @@ class CapsuleToggleView(
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = pillColor }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
-        textSize = dp(16f)
+        textSize = dp(if (labels.size > 2) 15f else 16f)
         // Selected label is white (user preference); soft shadow keeps it
         // readable on bright accent pills.
         setShadowLayer(dp(2f), 0f, dp(1f), Color.argb(110, 0, 0, 0))
@@ -61,7 +69,7 @@ class CapsuleToggleView(
     init {
         isClickable = true
         isFocusable = true
-        contentDescription = "$leftLabel / $rightLabel"
+        contentDescription = labels.joinToString(" / ")
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -77,19 +85,22 @@ class CapsuleToggleView(
         canvas.drawRoundRect(track, h / 2f, h / 2f, strokePaint)
 
         val inset = dp(4f)
-        val pillW = (w - inset * 2) / 2f
+        val pillW = (w - inset * 2) / labels.size
         val pillX = inset + fraction * pillW
         val pill = RectF(pillX, inset, pillX + pillW, h - inset)
         canvas.drawRoundRect(pill, (h - inset * 2) / 2f, (h - inset * 2) / 2f, pillPaint)
 
         val baseline = h / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
-        // Blend label colors by how much the pill covers each side.
-        textPaint.typeface = if (fraction < 0.5f) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-        textPaint.color = blend(unselectedTextColor, selectedTextColor, 1f - fraction)
-        canvas.drawText(leftLabel, w * 0.25f, baseline, textPaint)
-        textPaint.typeface = if (fraction >= 0.5f) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-        textPaint.color = blend(unselectedTextColor, selectedTextColor, fraction)
-        canvas.drawText(rightLabel, w * 0.75f, baseline, textPaint)
+        // Blend label colors by how much the pill covers each slot.
+        val nearest = fraction.toInt().coerceIn(0, labels.size - 1)
+        labels.forEachIndexed { i, label ->
+            val cover = (1f - abs(fraction - i)).coerceIn(0f, 1f)
+            textPaint.typeface = if (i == nearest ||
+                (fraction - nearest > 0.5f && i == nearest + 1))
+                Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            textPaint.color = blend(unselectedTextColor, selectedTextColor, cover)
+            canvas.drawText(label, w * (i + 0.5f) / labels.size, baseline, textPaint)
+        }
     }
 
     private fun blend(from: Int, to: Int, t: Float): Int {
@@ -110,7 +121,7 @@ class CapsuleToggleView(
             duration = 240
             interpolator = OvershootInterpolator(1.1f)
             addUpdateListener {
-                fraction = (it.animatedValue as Float).coerceIn(-0.04f, 1.04f)
+                fraction = (it.animatedValue as Float).coerceIn(-0.04f, labels.size - 1 + 0.04f)
                 invalidate()
             }
             start()
@@ -133,8 +144,8 @@ class CapsuleToggleView(
                 val dx = event.x - downX
                 if (abs(dx) > dp(4f)) dragging = true
                 if (dragging && width > 0) {
-                    val pillW = (width - dp(8f)) / 2f
-                    fraction = (downFraction + dx / pillW).coerceIn(0f, 1f)
+                    val pillW = (width - dp(8f)) / labels.size
+                    fraction = (downFraction + dx / pillW).coerceIn(0f, (labels.size - 1).toFloat())
                     invalidate()
                 }
                 return true
@@ -142,10 +153,10 @@ class CapsuleToggleView(
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 parent?.requestDisallowInterceptTouchEvent(false)
                 val index = if (dragging) {
-                    if (fraction > 0.5f) 1 else 0
+                    kotlin.math.round(fraction).toInt()
                 } else {
-                    if (event.x > width / 2f) 1 else 0
-                }
+                    (event.x / width * labels.size).toInt()
+                }.coerceIn(0, labels.size - 1)
                 settle(index)
                 performClick()
                 return true
