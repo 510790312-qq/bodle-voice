@@ -12,8 +12,8 @@ android {
         applicationId = "com.bodle.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 32
-        versionName = "1.3.8"
+        versionCode = 33
+        versionName = "1.3.9"
 
         // sherpa-onnx AAR ships several ABIs; phones are arm64-v8a.
         ndk {

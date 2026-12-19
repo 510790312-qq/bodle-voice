@@ -120,10 +120,12 @@ class MainActivity : ComponentActivity() {
     private var selectedVoiceIndex = 0
     private var qualitySteps = 8
     // 情绪预设：0 平静（默认）/ 1 开心 / 2 兴奋 / 3 笑声 / 4 害羞 /
-    // 5 诱惑 / 6 难过 / 7 生气 / 8 偷摸 / 9 低语 / 10 休息
+    // 5 诱惑 / 6 难过 / 7 悲伤 / 8 生气 / 9 愤怒 / 10 偷摸 /
+    // 11 低语 / 12 叹息 / 13 休息 / 14 重点
     private var emotionPreset = 0
     private val emotionNames = listOf(
-        "平静", "开心", "兴奋", "笑声", "害羞", "诱惑", "难过", "生气", "偷摸", "低语", "休息")
+        "平静", "开心", "兴奋", "笑声", "害羞", "诱惑", "难过", "悲伤",
+        "生气", "愤怒", "偷摸", "低语", "叹息", "休息", "重点")
     private var speed = 1.0f
     private var restoredSpeed: Float? = null
     private var darkMode = true
@@ -568,7 +570,7 @@ class MainActivity : ComponentActivity() {
         // Inline emotion tag chips: tap inserts [情绪] at the cursor;
         // generation then speaks the following text in that emotion.
         val chipNames = emotionNames + "停顿"
-        chipNames.chunked(6).forEach { rowNames ->
+        chipNames.chunked(8).forEach { rowNames ->
             val chipRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
@@ -592,7 +594,7 @@ class MainActivity : ComponentActivity() {
             inputCard.addView(chipRow)
         }
         inputCard.addView(label(
-            "在文字前加[情绪]，这句就用这个情绪念；[停顿]停一下，[笑声]单独放就是笑声。",
+            "在文字前加[情绪]，这句就用这个情绪念；[停顿]停一下，[笑声]单独放就是笑声，[叹息]单独放就是叹气。",
             12.5f, color = subColor()).apply {
             setPadding(dp(2), dp(10), dp(2), 0)
         })
@@ -1822,15 +1824,19 @@ class MainActivity : ComponentActivity() {
             // 开心 / 笑声： bright single exclamation endings.
             1, 3 -> s.replace("。", "！").replace("!", "！")
                 .replace(Regex("！{2,}"), "！")
+            // 愤怒： strongest triple-exclamation endings.
+            9 -> s.replace("。", "！！！")
+                .replace(Regex("！+"), "！！！")
+                .replace("!", "！！！")
             // 兴奋 / 生气： stronger double-exclamation endings.
-            2, 7 -> s.replace("。", "！！")
+            2, 8 -> s.replace("。", "！！")
                 .replace(Regex("(?<!！)！(?!！)"), "！！")
                 .replace("!", "！！")
                 .replace(Regex("！{3,}"), "！！")
-            // 害羞 / 难过 / 低语： trailing-off endings.
-            4, 6, 9 -> s.replace("。", "…").replace("！", "…").replace("!", "…")
+            // 害羞 / 难过 / 悲伤 / 低语 / 叹息： trailing-off endings.
+            4, 6, 7, 11, 12 -> s.replace("。", "…").replace("！", "…").replace("!", "…")
                 .replace(Regex("…{2,}"), "…")
-            5, 8 -> {
+            5, 10 -> {
                 // 诱惑 / 偷摸： trailing-off endings + slight pauses after
                 // commas in longer sentences, slow and lingering.
                 var t = s.replace("。", "…").replace("！", "…").replace("!", "…")
@@ -1839,21 +1845,28 @@ class MainActivity : ComponentActivity() {
                     .replace(Regex("…{2,}"), "…")
                 t
             }
+            // 重点： keep the writer's punctuation, just land the ending.
+            14 -> s
             // 休息： keep calm full stops, soften exclamations to ….
-            10 -> s.replace("！", "…").replace("!", "…")
+            13 -> s.replace("！", "…").replace("!", "…")
                 .replace(Regex("…{2,}"), "…")
             else -> s
         }
         if (!question) {
             val suffix = when (preset) {
-                1, 3 -> "！"; 2, 7 -> "！！"; 4, 5, 6, 8, 9, 10 -> "…"; else -> ""
+                1, 3, 14 -> "！"; 2, 8 -> "！！"; 9 -> "！！！"
+                4, 5, 6, 7, 10, 11, 12, 13 -> "…"; else -> ""
             }
             // Drop a trailing soft punctuation so the ending lands cleanly.
             s = s.trimEnd('，', ',', '、', '；', ';', '：', ':')
             // 休息 may legitimately end with 。; don't force … after it.
             val alreadyEnded = s.endsWith(suffix) ||
-                (preset == 10 && s.endsWith("。"))
+                (preset == 13 && s.endsWith("。"))
             if (suffix.isNotEmpty() && !alreadyEnded) s += suffix
+        }
+        if (preset == 12 && isFirst && !s.startsWith("唉")) {
+            // Sigh first, then speak: 唉… + the line.
+            s = "唉…$s"
         }
         if (preset == 3 && !hasLaughter) {
             // Laugh only around the whole passage, not every chunk.
@@ -1870,10 +1883,11 @@ class MainActivity : ComponentActivity() {
     // ZipVoice's speed is strongly non-linear (measured 2026-12-19 with
     // the Bodle voice: 1.15 roughly halves the audio and squeezes the
     // words together, 0.82 stretches it ~1.7x), so keep the multipliers
-    // close to 1.0. 偷摸 (8) keeps its user-approved 0.88.
+    // close to 1.0. 偷摸 (10) keeps its user-approved 0.88.
     private fun emotionSpeedMultiplier(preset: Int): Float = when (preset) {
         1 -> 1.03f; 2 -> 1.05f; 3 -> 1.02f; 4 -> 0.95f; 5 -> 0.90f
-        6 -> 0.96f; 7 -> 1.03f; 8 -> 0.88f; 9 -> 0.96f; 10 -> 0.93f
+        6 -> 0.96f; 7 -> 0.90f; 8 -> 1.03f; 9 -> 1.06f; 10 -> 0.88f
+        11 -> 0.96f; 12 -> 0.92f; 13 -> 0.93f; 14 -> 0.94f
         else -> 1.0f
     }
 
@@ -1882,12 +1896,14 @@ class MainActivity : ComponentActivity() {
         if (preset == 0 || samples.isEmpty()) return samples
         val pitch = when (preset) {
             1 -> 1.06f; 2 -> 1.10f; 3 -> 1.08f; 4 -> 1.05f; 5 -> 0.96f
-            6 -> 0.94f; 7 -> 1.03f; 8 -> 0.95f; 9 -> 0.98f; 10 -> 0.93f
+            6 -> 0.94f; 7 -> 0.92f; 8 -> 1.03f; 9 -> 1.06f; 10 -> 0.95f
+            11 -> 0.98f; 12 -> 0.96f; 13 -> 0.93f; 14 -> 1.02f
             else -> 1.0f
         }
         val gain = when (preset) {
-            1, 3, 7 -> 1.1f; 2 -> 1.15f; 4 -> 0.8f; 5, 10 -> 0.85f
-            6 -> 0.9f; 8 -> 0.32f; 9 -> 0.45f; else -> 1.0f
+            1, 3, 8 -> 1.1f; 2 -> 1.15f; 4, 7 -> 0.8f; 5, 12, 13 -> 0.85f
+            6 -> 0.9f; 9 -> 1.2f; 10 -> 0.32f; 11 -> 0.45f; 14 -> 1.12f
+            else -> 1.0f
         }
         val outSize = (samples.size / pitch).toInt().coerceAtLeast(1)
         val out = FloatArray(outSize)
@@ -1908,9 +1924,11 @@ class MainActivity : ComponentActivity() {
             // 低语： breathier, less muffled; 休息： gentle lowpass only.
             4 -> whisperify(out, alpha = 0.50f, noiseLevel = 0.12f)
             5 -> whisperify(out, alpha = 0.45f, noiseLevel = 0.22f)
-            8 -> whisperify(out, alpha = 0.22f, noiseLevel = 0.30f)
-            9 -> whisperify(out, alpha = 0.30f, noiseLevel = 0.38f)
-            10 -> whisperify(out, alpha = 0.60f, noiseLevel = 0f)
+            7 -> whisperify(out, alpha = 0.45f, noiseLevel = 0.10f)
+            10 -> whisperify(out, alpha = 0.22f, noiseLevel = 0.30f)
+            11 -> whisperify(out, alpha = 0.30f, noiseLevel = 0.38f)
+            12 -> whisperify(out, alpha = 0.50f, noiseLevel = 0.18f)
+            13 -> whisperify(out, alpha = 0.60f, noiseLevel = 0f)
         }
         return out
     }
@@ -1977,7 +1995,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun parseEmotionJobs(text: String, defaultEmotion: Int): List<GenJob> {
         val tagRegex = Regex(
-            "\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|生气|偷摸|低语|休息|停顿)\\]")
+            "\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|悲伤|生气|愤怒|偷摸|低语|叹息|休息|重点|停顿)\\]")
         // Tokenize into tag names and the text between them.
         val tokens = mutableListOf<Pair<Boolean, String>>() // isTag to value
         var pos = 0
@@ -2007,6 +2025,17 @@ class MainActivity : ComponentActivity() {
                 if (value.isNotBlank()) addSegment(value, current)
             } else if (value == "停顿") {
                 jobs.add(GenJob.Pause)
+            } else if (value == "叹息") {
+                val next = tokens.getOrNull(i + 1)
+                if (next != null && !next.first && next.second.isNotBlank()) {
+                    current = 12 // sigh emotion for the following text
+                } else {
+                    // Standalone sigh; emotionText sees 唉 already and
+                    // won't prepend another.
+                    jobs.add(GenJob.Speech(
+                        "唉……", 12,
+                        isFirst = true, isLast = true, hasLaughter = false))
+                }
             } else if (value == "笑声") {
                 val next = tokens.getOrNull(i + 1)
                 if (next != null && !next.first && next.second.isNotBlank()) {
@@ -2206,7 +2235,7 @@ class MainActivity : ComponentActivity() {
     private fun scriptFileName(): String {
         val raw = if (::input.isInitialized) input.text.toString() else ""
         val cleaned = raw
-            .replace(Regex("\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|生气|偷摸|低语|休息|停顿)]"), "")
+            .replace(Regex("\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|悲伤|生气|愤怒|偷摸|低语|叹息|休息|重点|停顿)]"), "")
             .replace(Regex("[/\\\\:*?\"<>|\\r\\n\\t]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim().trim('.', ' ')
