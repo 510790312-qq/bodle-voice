@@ -1,0 +1,232 @@
+package com.bodle.voice
+
+import android.animation.ValueAnimator
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.view.MotionEvent
+import android.view.View
+import android.view.animation.OvershootInterpolator
+import kotlin.math.abs
+
+/**
+ * Sliding capsule toggle as ONE custom view: track, pill and both labels
+ * are drawn in onDraw and touches handled in onTouchEvent, so no child
+ * view or parent can steal the drag. Tap a side or drag the pill;
+ * release snaps to the nearest side with a slight overshoot.
+ * onSelect fires when the settled side changes; onSettled after every
+ * gesture (dark mode recreates the activity there).
+ */
+class CapsuleToggleView(
+    context: Context,
+    private val leftLabel: String,
+    private val rightLabel: String,
+    selected: Int,
+    private val trackColor: Int,
+    private val strokeColor: Int,
+    private val pillColor: Int,
+    private val selectedTextColor: Int,
+    private val unselectedTextColor: Int,
+    private val onSelect: (Int) -> Unit,
+    private val onSettled: ((Int) -> Unit)? = null,
+) : View(context) {
+
+    private var current = selected.coerceIn(0, 1)
+    private var fraction = current.toFloat() // 0 = left, 1 = right
+    private var animator: ValueAnimator? = null
+    private var downX = 0f
+    private var downFraction = 0f
+    private var dragging = false
+
+    private val density = resources.displayMetrics.density
+    private fun dp(v: Float) = v * density
+
+    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = trackColor }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = strokeColor; style = Paint.Style.STROKE; strokeWidth = dp(1f)
+    }
+    private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = pillColor }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        textSize = dp(16f)
+    }
+
+    init {
+        isClickable = true
+        isFocusable = true
+        contentDescription = "$leftLabel / $rightLabel"
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        setMeasuredDimension(w, dp(52f).toInt())
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val track = RectF(dp(0.5f), dp(0.5f), w - dp(0.5f), h - dp(0.5f))
+        canvas.drawRoundRect(track, h / 2f, h / 2f, trackPaint)
+        canvas.drawRoundRect(track, h / 2f, h / 2f, strokePaint)
+
+        val inset = dp(4f)
+        val pillW = (w - inset * 2) / 2f
+        val pillX = inset + fraction * pillW
+        val pill = RectF(pillX, inset, pillX + pillW, h - inset)
+        canvas.drawRoundRect(pill, (h - inset * 2) / 2f, (h - inset * 2) / 2f, pillPaint)
+
+        val baseline = h / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
+        // Blend label colors by how much the pill covers each side.
+        textPaint.typeface = if (fraction < 0.5f) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        textPaint.color = blend(unselectedTextColor, selectedTextColor, 1f - fraction)
+        canvas.drawText(leftLabel, w * 0.25f, baseline, textPaint)
+        textPaint.typeface = if (fraction >= 0.5f) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        textPaint.color = blend(unselectedTextColor, selectedTextColor, fraction)
+        canvas.drawText(rightLabel, w * 0.75f, baseline, textPaint)
+    }
+
+    private fun blend(from: Int, to: Int, t: Float): Int {
+        val k = t.coerceIn(0f, 1f)
+        fun ch(shift: Int): Int {
+            val a = (from shr shift) and 0xFF
+            val b = (to shr shift) and 0xFF
+            return (a + (b - a) * k).toInt()
+        }
+        return Color.argb(255, ch(16), ch(8), ch(0))
+    }
+
+    private fun settle(index: Int) {
+        val changed = index != current
+        current = index
+        animator?.cancel()
+        animator = ValueAnimator.ofFloat(fraction, index.toFloat()).apply {
+            duration = 240
+            interpolator = OvershootInterpolator(1.1f)
+            addUpdateListener {
+                fraction = (it.animatedValue as Float).coerceIn(-0.04f, 1.04f)
+                invalidate()
+            }
+            start()
+        }
+        if (changed) onSelect(index)
+        onSettled?.invoke(index)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                animator?.cancel()
+                downX = event.x
+                downFraction = fraction
+                dragging = false
+                parent?.requestDisallowInterceptTouchEvent(true)
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = event.x - downX
+                if (abs(dx) > dp(4f)) dragging = true
+                if (dragging && width > 0) {
+                    val pillW = (width - dp(8f)) / 2f
+                    fraction = (downFraction + dx / pillW).coerceIn(0f, 1f)
+                    invalidate()
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+                val index = if (dragging) {
+                    if (fraction > 0.5f) 1 else 0
+                } else {
+                    if (event.x > width / 2f) 1 else 0
+                }
+                settle(index)
+                performClick()
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+}
+
+/**
+ * Pushpin icon drawn as vector paths. Unpinned: gray outline （无色）.
+ * Pinned: filled accent theme color.
+ */
+class PinIconView(context: Context) : View(context) {
+    var pinned: Boolean = false
+        set(value) { field = value; invalidate() }
+    var accent: Int = Color.parseColor("#5EA8FF")
+    var outline: Int = Color.parseColor("#9A9AA3")
+
+    private val density = resources.displayMetrics.density
+    private fun dp(v: Float) = v * density
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    init {
+        isClickable = true
+        contentDescription = "置顶"
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        setMeasuredDimension(dp(40f).toInt(), dp(40f).toInt())
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        // Pin in a 24x24 unit space, tilted like a classic map pin tack:
+        // round head, trapezoid body, collar, needle.
+        val s = minOf(width, height) / 24f
+        canvas.save()
+        canvas.translate(width / 2f, height / 2f)
+        canvas.rotate(45f)
+        canvas.scale(s, s)
+        canvas.translate(-12f, -12f)
+
+        val body = Path().apply {
+            // head
+            addCircle(12f, 5.2f, 3.4f, Path.Direction.CW)
+            // body trapezoid
+            moveTo(7.2f, 9.4f)
+            lineTo(16.8f, 9.4f)
+            lineTo(14.6f, 15.2f)
+            lineTo(9.4f, 15.2f)
+            close()
+        }
+        if (pinned) {
+            paint.style = Paint.Style.FILL
+            paint.color = accent
+            canvas.drawPath(body, paint)
+            // collar
+            canvas.drawRoundRect(RectF(8.6f, 15.2f, 15.4f, 17.4f), 1.1f, 1.1f, paint)
+            // needle
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 1.9f
+            canvas.drawLine(12f, 17.4f, 12f, 22.2f, paint)
+        } else {
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 1.7f
+            paint.color = outline
+            canvas.drawPath(body, paint)
+            canvas.drawRoundRect(RectF(8.6f, 15.2f, 15.4f, 17.4f), 1.1f, 1.1f, paint)
+            canvas.drawLine(12f, 17.4f, 12f, 22.2f, paint)
+        }
+        canvas.restore()
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+}

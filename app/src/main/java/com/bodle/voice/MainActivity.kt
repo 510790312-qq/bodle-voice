@@ -218,8 +218,15 @@ class MainActivity : ComponentActivity() {
     private fun subColor() = if (darkMode) Color.parseColor("#9A9AA3") else Color.parseColor("#6E6E78")
     private fun strokeColor() = if (darkMode) Color.parseColor("#2B2B30") else Color.parseColor("#E3E3EA")
     private fun accentColor() = prefs().getInt("theme_color", Color.parseColor("#5EA8FF"))
-    private fun onAccentColor() =
-        if (Color.luminance(accentColor()) > 0.55f) Color.parseColor("#141414") else Color.WHITE
+    /** Pick black/white text by WCAG contrast ratio against the accent.
+     *  Light accents (teal #2ED3B7, fluorescent #C8F542, blue #5EA8FF)
+     *  get black text; only truly dark accents get white. */
+    private fun onAccentColor(): Int {
+        val lum = Color.luminance(accentColor()).toDouble()
+        val contrastBlack = (lum + 0.05) / 0.05
+        val contrastWhite = 1.05 / (lum + 0.05)
+        return if (contrastBlack >= contrastWhite) Color.parseColor("#111114") else Color.WHITE
+    }
 
     private fun rounded(color: Int, radiusDp: Int, stroke: Int? = null): GradientDrawable =
         GradientDrawable().apply {
@@ -302,105 +309,29 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Sliding capsule toggle: pill thumb slides between two labels.
-     * Tap a side or drag/swipe the capsule; onSelect fires when the pill
-     * settles on a (possibly new) side, onSettled after every gesture
-     * (used for dark mode, which recreates the activity).
+     * Sliding capsule toggle (single custom view, see CapsuleToggleView):
+     * tap a side or drag the pill. Unselected label uses textColor at
+     * 72% alpha for readability on the track.
      */
     private fun capsuleToggle(
         left: String, right: String, selected: Int,
         onSelect: (Int) -> Unit, onSettled: ((Int) -> Unit)? = null,
-    ): FrameLayout {
-        var current = selected.coerceIn(0, 1)
-        val track = FrameLayout(this).apply {
-            background = rounded(
-                if (darkMode) Color.parseColor("#232327") else Color.parseColor("#E9E9EF"),
-                26, strokeColor())
+    ): CapsuleToggleView {
+        val unselected = Color.argb(
+            184, Color.red(textColor()), Color.green(textColor()), Color.blue(textColor()))
+        return CapsuleToggleView(
+            this, left, right, selected,
+            trackColor = if (darkMode) Color.parseColor("#232327") else Color.parseColor("#E9E9EF"),
+            strokeColor = strokeColor(),
+            pillColor = accentColor(),
+            selectedTextColor = onAccentColor(),
+            unselectedTextColor = unselected,
+            onSelect = onSelect, onSettled = onSettled,
+        ).apply {
             layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply {
                 topMargin = dp(8); bottomMargin = dp(14)
             }
-            isClickable = true
         }
-        val pill = View(this).apply {
-            background = rounded(accentColor(), 22)
-            elevation = dp(2).toFloat()
-        }
-        track.addView(pill, FrameLayout.LayoutParams(0, dp(44)).apply {
-            gravity = Gravity.CENTER_VERTICAL or Gravity.START
-            leftMargin = dp(4)
-        })
-        val leftLabel = label(left, 15f).apply { gravity = Gravity.CENTER }
-        val rightLabel = label(right, 15f).apply { gravity = Gravity.CENTER }
-        val labelRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        labelRow.addView(leftLabel, LinearLayout.LayoutParams(0, -1, 1f))
-        labelRow.addView(rightLabel, LinearLayout.LayoutParams(0, -1, 1f))
-        track.addView(labelRow, FrameLayout.LayoutParams(-1, -1))
-
-        fun pillTravel(): Float = (track.width - dp(8)) / 2f
-        fun refreshLabels(sel: Int) {
-            leftLabel.setTextColor(if (sel == 0) onAccentColor() else subColor())
-            leftLabel.typeface = if (sel == 0) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-            rightLabel.setTextColor(if (sel == 1) onAccentColor() else subColor())
-            rightLabel.typeface = if (sel == 1) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-        }
-        fun settle(index: Int, animate: Boolean = true) {
-            val changed = index != current
-            current = index
-            refreshLabels(index)
-            val target = index * pillTravel()
-            if (animate && track.width > 0) {
-                pill.animate().translationX(target).setDuration(240)
-                    .setInterpolator(OvershootInterpolator(1.2f)).start()
-            } else {
-                pill.translationX = target
-            }
-            if (changed) onSelect(index)
-            onSettled?.invoke(index)
-        }
-        refreshLabels(current)
-        track.addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
-            val w = r - l
-            if (w > 0) {
-                val lp = pill.layoutParams as FrameLayout.LayoutParams
-                lp.width = (w - dp(8)) / 2
-                pill.layoutParams = lp
-                pill.translationX = current * pillTravel()
-            }
-        }
-        var downX = 0f
-        var startTx = 0f
-        var dragging = false
-        track.setOnTouchListener { v, e ->
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = e.x; startTx = pill.translationX; dragging = false
-                    v.parent?.requestDisallowInterceptTouchEvent(true)
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = e.x - downX
-                    if (kotlin.math.abs(dx) > dp(6)) dragging = true
-                    if (dragging) {
-                        pill.animate().cancel()
-                        pill.translationX = (startTx + dx).coerceIn(0f, pillTravel())
-                        refreshLabels(if (pill.translationX > pillTravel() / 2f) 1 else 0)
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    v.parent?.requestDisallowInterceptTouchEvent(false)
-                    val index = if (dragging) {
-                        if (pill.translationX > pillTravel() / 2f) 1 else 0
-                    } else {
-                        if (e.x > v.width / 2f) 1 else 0
-                    }
-                    settle(index)
-                    true
-                }
-                else -> false
-            }
-        }
-        return track
     }
 
     private fun divider(): View = View(this).apply {
@@ -487,25 +418,12 @@ class MainActivity : ComponentActivity() {
         ordered.forEach { container.addView(it) }
     }
 
-    /** Pin badge: colorless when unpinned, theme color when pinned. */
-    private fun stylePinBadge(badge: TextView, pinned: Boolean) {
-        badge.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            if (pinned) setColor(accentColor())
-            else {
-                setColor(Color.TRANSPARENT)
-                setStroke(dp(1), strokeColor())
-            }
-        }
-        badge.setTextColor(if (pinned) onAccentColor() else subColor())
-    }
-
-    private fun togglePinned(voiceName: String, pinBadge: TextView) {
+    private fun togglePinned(voiceName: String, pinBadge: PinIconView) {
         val pinned = pinnedNames().toMutableSet()
         val added = if (voiceName in pinned) { pinned.remove(voiceName); false }
             else { pinned.add(voiceName); true }
         prefs().edit().putStringSet("pinned_voices", pinned).apply()
-        stylePinBadge(pinBadge, added)
+        pinBadge.pinned = added
         reorderVoiceCards()
         toast(if (added) "已置顶音色：$voiceName" else "已取消置顶：$voiceName")
     }
@@ -803,12 +721,13 @@ class MainActivity : ComponentActivity() {
                 setOnClickListener { toggleFavorite(voice) }
             })
             val isPinned = voice.name in pinnedNames()
-            voiceCard.addView(label("↑", 17f, bold = true).apply {
-                gravity = Gravity.CENTER
-                stylePinBadge(this, isPinned)
+            voiceCard.addView(PinIconView(this).apply {
+                pinned = isPinned
+                accent = accentColor()
+                outline = subColor()
                 setOnClickListener { togglePinned(voice.name, this) }
-            }, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-                leftMargin = dp(10); rightMargin = dp(2)
+            }, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                leftMargin = dp(6); rightMargin = dp(0)
             })
             if (voice.assetPath.startsWith("/")) {
                 voiceCard.addView(label("✕", 19f, bold = true,
