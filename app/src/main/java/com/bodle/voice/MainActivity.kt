@@ -1788,13 +1788,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun emotionSpeedMultiplier(preset: Int): Float =
-        when (preset) { 1 -> 1.08f; 2 -> 0.88f; 3 -> 1.05f; 4 -> 0.92f; else -> 1.0f }
+        when (preset) { 1 -> 1.08f; 2 -> 0.88f; 3 -> 1.05f; 4 -> 0.88f; else -> 1.0f }
 
     /** Pitch shift by linear-interpolation resampling + gain/soft-clip. */
     private fun applyEmotionAudio(samples: FloatArray, preset: Int): FloatArray {
         if (preset == 0 || samples.isEmpty()) return samples
-        val pitch = when (preset) { 1 -> 1.06f; 2 -> 0.94f; 3 -> 1.03f; 4 -> 0.97f; else -> 1.0f }
-        val gain = when (preset) { 1, 3 -> 1.1f; 2 -> 0.9f; 4 -> 0.55f; else -> 1.0f }
+        val pitch = when (preset) { 1 -> 1.06f; 2 -> 0.94f; 3 -> 1.03f; 4 -> 0.95f; else -> 1.0f }
+        val gain = when (preset) { 1, 3 -> 1.1f; 2 -> 0.9f; 4 -> 0.32f; else -> 1.0f }
         val outSize = (samples.size / pitch).toInt().coerceAtLeast(1)
         val out = FloatArray(outSize)
         for (i in 0 until outSize) {
@@ -1819,8 +1819,8 @@ class MainActivity : ComponentActivity() {
      * level for a hushed, secretive feel. Still intelligible.
      */
     private fun whisperify(x: FloatArray) {
-        val alpha = 0.35f          // lowpass coefficient (muffle)
-        val noiseLevel = 0.18f     // breath noise relative to envelope
+        val alpha = 0.22f          // lowpass coefficient (muffle)
+        val noiseLevel = 0.30f     // breath noise relative to envelope
         var lp = 0f                 // lowpassed signal state
         var env = 0f                // smoothed |signal| envelope
         var noiseLp = 0f            // lowpassed noise (for highpass-ish)
