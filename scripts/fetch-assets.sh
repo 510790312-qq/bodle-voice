@@ -11,6 +11,7 @@ tar xf model.tar.bz2
 curl -L --fail -o vocoder.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos_24khz.onnx
 curl -L --fail -o sherpa-onnx-2.0.4.aar https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar
 curl -L --fail -o jump3r-1.0.5.jar https://repo1.maven.org/maven2/de/sciss/jump3r/1.0.5/jump3r-1.0.5.jar
+curl -L --fail -o cmudict.dict https://raw.githubusercontent.com/cmusphinx/cmudict/master/cmudict.dict
 cd - > /dev/null
 # Model .onnx files go to the full flavor only; lite downloads them
 # on first use. tokens/lexicon stay in main (both packages).
@@ -27,6 +28,10 @@ cp /tmp/bodle-voice-dl/sherpa-onnx-2.0.4.aar app/libs/
 python3 scripts/patch-sherpa-aar.py app/libs/sherpa-onnx-2.0.4.aar \
   app/libs/sherpa-onnx-2.0.4-noload.aar
 cp /tmp/bodle-voice-dl/jump3r-1.0.5.jar app/libs/
+# English synthesis needs English word->IPA entries in the lexicon
+# (shipped lexicon is Chinese-only; sherpa-onnx >=2.0 ignores the
+# espeak-ng data dir). Generated from CMUdict, ~126k words.
+python3 scripts/make-en-lexicon.py /tmp/bodle-voice-dl/cmudict.dict "$MODEL_DIR/lexicon.txt"
 # Built-in voices removed in v1.3.11: no reference WAVs to decode.
 
 echo "assets ready"

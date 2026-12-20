@@ -12,8 +12,8 @@ android {
         applicationId = "com.bodle.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 38
-        versionName = "1.3.14"
+        versionCode = 39
+        versionName = "1.3.15"
 
         // sherpa-onnx AAR ships several ABIs; phones are arm64-v8a.
         ndk {
@@ -93,9 +93,9 @@ android {
     // Model files must stay uncompressed so the native code can read
     // them straight from the APK assets.
     androidResources {
-        noCompress += listOf("onnx", "wav", "txt")
+        noCompress += listOf("onnx", "wav")
         // Built-in voices removed v1.3.11: reference WAVs never ship.
-        ignoreAssetsPattern = "reference*.wav:reference*.wav.b64"
+        ignoreAssetsPattern = "reference*"
     }
 
     packaging {

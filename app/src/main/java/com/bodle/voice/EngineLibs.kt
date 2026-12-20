@@ -61,10 +61,45 @@ object EngineLibs {
     ) {
         if (!BuildConfig.MINI || loaded) return
         val storeDir = File(context.filesDir, "engine").apply { mkdirs() }
+        val loadDir = File(context.codeCacheDir, "engine").apply { mkdirs() }
+        // Two attempts: if loading fails (corrupt copy that still
+        // matched size, truncated write, ...), wipe both dirs and
+        // re-download once instead of failing every generation with
+        // no in-app recovery.
+        for (attempt in 0..1) {
+            downloadMissing(storeDir, mirror, download, onStatus)
+            copyToLoadDir(storeDir, loadDir)
+            try {
+                System.load(File(loadDir, "libonnxruntime.so").absolutePath)
+                System.load(File(loadDir, "libsherpa-onnx-jni.so").absolutePath)
+                loaded = true
+                return
+            } catch (e: UnsatisfiedLinkError) {
+                if (attempt == 1) {
+                    throw IllegalStateException(
+                        "语音引擎加载失败：${e.message}，已清除引擎文件，" +
+                            "重新生成会重新下载")
+                }
+                onStatus("语音引擎文件损坏，正在重新下载…")
+                storeDir.listFiles()?.forEach { it.delete() }
+                loadDir.listFiles()?.forEach { it.delete() }
+            }
+        }
+    }
+
+    private fun downloadMissing(
+        storeDir: File,
+        mirror: String,
+        download: (url: String, dest: File, size: Long,
+                   onProgress: (Long, Long, Double) -> Unit) -> Unit,
+        onStatus: (String) -> Unit,
+    ) {
         val total = ENGINE_FILES.sumOf { it.second }
-        var done = ENGINE_FILES.sumOf { (name, size, _) ->
+        var done = ENGINE_FILES.sumOf { (name, size, sha) ->
             val f = File(storeDir, name)
-            if (f.exists() && f.length() == size) size else 0L
+            if (f.exists() && f.length() == size && sha256(f) == sha) {
+                size
+            } else 0L
         }
         if (done < total) {
             onStatus("首次使用需下载语音引擎（约 ${total / 1024 / 1024}MB），" +
@@ -76,11 +111,10 @@ object EngineLibs {
                 sha256(dest) == sha) continue
             if (dest.exists()) dest.delete()
             val url = ENGINE_BASE_URL + name
-            val effective = if (mirror.isBlank()) url else mirror + url
             val part = File(storeDir, "$name.part")
-            if (part.exists()) part.delete()
             val baseDone = done
-            try {
+            fun fetch(effective: String) {
+                if (part.exists()) part.delete()
                 download(effective, part, size) { d, _, speedBps ->
                     val pct = ((baseDone + d) * 100 / total).toInt()
                         .coerceIn(0, 100)
@@ -88,8 +122,24 @@ object EngineLibs {
                         "%.1f MB/s（约 ${total / 1024 / 1024}MB，只下一次）…"
                             .format(speedBps / 1024.0 / 1024.0))
                 }
+            }
+            try {
+                if (mirror.isBlank()) {
+                    fetch(url)
+                } else {
+                    try {
+                        fetch(mirror + url)
+                    } catch (e: Exception) {
+                        if (e.message == "已取消") throw e
+                        // Mirror dead/stale: fall back to direct
+                        // instead of failing the whole first run.
+                        onStatus("镜像下载失败，改直连下载语音引擎…")
+                        fetch(url)
+                    }
+                }
             } catch (e: Exception) {
                 part.delete()
+                if (e.message == "已取消") throw e
                 throw IllegalStateException(
                     "语音引擎下载失败：${e.message}，检查网络后重试")
             }
@@ -104,13 +154,17 @@ object EngineLibs {
                 part.copyTo(dest, overwrite = true); part.delete()
             }
         }
-        // Copy into the code-cache dir (the only writable location
-        // Android 10+ allows dlopen from) and load by absolute path.
-        val loadDir = File(context.codeCacheDir, "engine").apply { mkdirs() }
-        for ((name, size, _) in ENGINE_FILES) {
+    }
+
+    /** Copy store -> code-cache, SHA-verifying the copy: a same-size
+     *  corrupt copy previously passed the size check and then failed
+     *  dlopen forever. */
+    private fun copyToLoadDir(storeDir: File, loadDir: File) {
+        for ((name, size, sha) in ENGINE_FILES) {
             val src = File(storeDir, name)
             val dst = File(loadDir, name)
-            if (!dst.exists() || dst.length() != size) {
+            if (!dst.exists() || dst.length() != size ||
+                sha256(dst) != sha) {
                 val tmp = File(loadDir, "$name.tmp")
                 src.copyTo(tmp, overwrite = true)
                 if (dst.exists()) dst.delete()
@@ -120,13 +174,6 @@ object EngineLibs {
             }
             dst.setReadable(true, false)
         }
-        try {
-            System.load(File(loadDir, "libonnxruntime.so").absolutePath)
-            System.load(File(loadDir, "libsherpa-onnx-jni.so").absolutePath)
-        } catch (e: UnsatisfiedLinkError) {
-            throw IllegalStateException("语音引擎加载失败：${e.message}")
-        }
-        loaded = true
     }
 
     private fun sha256(file: File): String {

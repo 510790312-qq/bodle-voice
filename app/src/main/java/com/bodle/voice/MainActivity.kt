@@ -118,6 +118,7 @@ class MainActivity : ComponentActivity() {
     // edited) input box, so name and content always match.
     private var generatedScript: String? = null
     @Volatile private var cancelModelDownload = false
+    @Volatile private var cancelCloneDownload = false
     @Volatile private var downloadingModel = false
 
     private lateinit var input: EditText
@@ -156,6 +157,7 @@ class MainActivity : ComponentActivity() {
     private var voiceSearchEmpty: TextView? = null
     private var backToTopBtn: Button? = null
     private var generateFab: Button? = null
+    private var regenFab: Button? = null
     // Floating button state: false = 🎙 generate, true = ▶ play the
     // just-generated MP3 (long-press downloads it). Any script/voice/
     // speed change resets it back to 🎙.
@@ -654,6 +656,10 @@ class MainActivity : ComponentActivity() {
         pageViews.forEachIndexed { i, page -> page.visibility = if (i == index) View.VISIBLE else View.GONE }
         backToTopBtn?.visibility = if (index == 1) View.VISIBLE else View.GONE
         generateFab?.visibility = if (index == 0) View.VISIBLE else View.GONE
+        regenFab?.visibility =
+            if (index == 0 && fabPlayReady && !generating) {
+                View.VISIBLE
+            } else View.GONE
     }
 
     private fun buildUi() {
@@ -851,7 +857,7 @@ class MainActivity : ComponentActivity() {
             effectPreset = index
             prefs().edit().putInt("effect_preset", index).apply()
             resetFabToGenerate()
-            if (index == 4) toast("酒吧音效每次生成都不一样")
+            if (index == 4) toast("酒吧音效是背景音乐，每次生成换一首")
         })
         applySavedSpeedForCurrentVoice(initial = true)
         home.addView(optionCard)
@@ -1413,6 +1419,35 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.BOTTOM or Gravity.START
             leftMargin = dp(18)
             bottomMargin = dp(96)
+        })
+
+        // 重新生成：smaller ↻ beside the play FAB, only after a
+        // successful generation. Regenerates with current script/
+        // voice/emotion/effect (酒吧 music re-rolls every take).
+        regenFab = Button(this).apply {
+            text = "↻"
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(accentColor())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(cardColor())
+                setStroke(dp(2), accentColor())
+            }
+            stateListAnimator = null
+            elevation = dp(8).toFloat()
+            contentDescription = "重新生成"
+            visibility = if (fabPlayReady && lastFile?.exists() == true) {
+                View.VISIBLE
+            } else View.GONE
+            setOnClickListener {
+                if (!generating) onGenerate()
+            }
+        }
+        root.addView(regenFab, FrameLayout.LayoutParams(dp(48), dp(48)).apply {
+            gravity = Gravity.BOTTOM or Gravity.START
+            leftMargin = dp(18 + 64 + 10)
+            bottomMargin = dp(96 + 8)
         })
 
         // ------------------------------------------------------ 液态玻璃 Dock
@@ -2022,191 +2057,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * Multi-thread ranged download (4–8 threads) with single-thread
-     * fallback: probes with `Range: bytes=0-0`; if the server (or
-     * mirror) does not answer 206 with a total, or any chunk fails,
-     * the whole file is fetched single-threaded instead. Progress
-     * reports (done, total, bytes/sec EMA). Returns bytes written.
-     */
     private fun downloadFileMultiThread(
         url: String, dest: File, expectedSize: Long,
         isCancelled: () -> Boolean = { false },
         onProgress: (done: Long, total: Long, speedBps: Double) -> Unit,
-    ): Long {
-        fun open(range: String? = null): HttpURLConnection =
-            (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 20000
-                readTimeout = 60000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "BodleVoice/${currentVersionName()}")
-                if (range != null) setRequestProperty("Range", range)
-            }
-        // Speed meter shared by both paths.
-        val startMs = System.currentTimeMillis()
-        var lastMs = startMs
-        var lastDone = 0L
-        var emaSpeed = 0.0
-        val progressLock = Any()
-        fun report(done: Long, total: Long) {
-            synchronized(progressLock) {
-                val now = System.currentTimeMillis()
-                val dt = now - lastMs
-                if (dt >= 300 || done >= total) {
-                    if (dt > 0) {
-                        val inst = (done - lastDone) * 1000.0 / dt
-                        emaSpeed = if (emaSpeed == 0.0) inst
-                            else emaSpeed * 0.6 + inst * 0.4
-                    }
-                    lastMs = now; lastDone = done
-                    onProgress(done, total, emaSpeed)
-                }
-            }
-        }
-        fun singleThread(): Long {
-            val conn = open()
-            try {
-                if (conn.responseCode !in 200..299) {
-                    throw IllegalStateException("下载服务器返回 ${conn.responseCode}")
-                }
-                val total = when {
-                    conn.contentLengthLong > 0 -> conn.contentLengthLong
-                    expectedSize > 0 -> expectedSize
-                    else -> -1L
-                }
-                var downloaded = 0L
-                conn.inputStream.use { input ->
-                    FileOutputStream(dest).use { output ->
-                        val buffer = ByteArray(128 * 1024)
-                        while (true) {
-                            if (isCancelled()) throw IllegalStateException("已取消")
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            report(downloaded, total)
-                        }
-                        output.flush()
-                    }
-                }
-                if (total > 0 && downloaded != total) {
-                    throw IllegalStateException("下载不完整，请重试")
-                }
-                report(downloaded, if (total > 0) total else downloaded)
-                return downloaded
-            } finally {
-                conn.disconnect()
-            }
-        }
-        // Probe range support + total size.
-        var total = expectedSize
-        var rangeOk = false
-        try {
-            val probe = open("bytes=0-0")
-            try {
-                if (probe.responseCode == 206) {
-                    val cr = probe.getHeaderField("Content-Range") ?: ""
-                    val t = cr.substringAfterLast('/').toLongOrNull()
-                    // A total that disagrees with the known size means
-                    // a stale/wrong mirror file: do not splice chunks
-                    // from it; single-thread + size/SHA checks decide.
-                    if (t != null && t > 0 &&
-                        (expectedSize <= 0 || t == expectedSize)) {
-                        total = t; rangeOk = true
-                    }
-                    // Drain the 1-byte body so the connection closes
-                    // clean. ONLY for 206: a 200 here means Range was
-                    // ignored and the body is the whole file — reading
-                    // it would load ~200MB into memory and then
-                    // download it all over again single-threaded.
-                    try { probe.inputStream.use { it.readBytes() } }
-                    catch (e: Exception) {}
-                }
-            } finally {
-                probe.disconnect()
-            }
-        } catch (e: Exception) {
-            rangeOk = false
-        }
-        // Small files / no range support: single thread is fine.
-        if (!rangeOk || total < 4L * 1024 * 1024) return singleThread()
-        val threads = (total / (8L * 1024 * 1024)).toInt().coerceIn(4, 8)
-        val chunk = (total + threads - 1) / threads
-        val done = AtomicLong(0)
-        val failure = AtomicReference<Exception?>(null)
-        RandomAccessFile(dest, "rw").use { it.setLength(total) }
-        val workers = (0 until threads).map { i ->
-            Thread {
-                val start = i * chunk
-                val end = minOf(start + chunk, total) - 1
-                if (start > end) return@Thread
-                var conn: HttpURLConnection? = null
-                try {
-                    conn = open("bytes=$start-$end")
-                    if (conn.responseCode != 206) {
-                        throw IllegalStateException(
-                            "分片下载返回 ${conn.responseCode}")
-                    }
-                    // Mirror must return exactly the requested range;
-                    // a shifted 206 would splice a corrupt file that
-                    // only fails SHA at the very end. Mismatch throws
-                    // here and the whole download falls back to
-                    // single-thread instead.
-                    val cr = conn.getHeaderField("Content-Range") ?: ""
-                    val m = Regex("bytes (\\d+)-(\\d+)/(\\d+)")
-                        .find(cr)
-                    if (m == null ||
-                        m.groupValues[1].toLong() != start ||
-                        m.groupValues[2].toLong() != end ||
-                        m.groupValues[3].toLong() != total) {
-                        throw IllegalStateException("分片范围不一致")
-                    }
-                    RandomAccessFile(dest, "rw").use { raf ->
-                        raf.seek(start)
-                        conn.inputStream.use { input ->
-                            val buffer = ByteArray(128 * 1024)
-                            var written = 0L
-                            val want = end - start + 1
-                            while (written < want) {
-                                if (isCancelled()) {
-                                    throw IllegalStateException("已取消")
-                                }
-                                val read = input.read(
-                                    buffer, 0,
-                                    minOf(buffer.size.toLong(),
-                                        want - written).toInt())
-                                if (read < 0) break
-                                raf.write(buffer, 0, read)
-                                written += read
-                                report(done.addAndGet(read.toLong()), total)
-                            }
-                            if (written != want) {
-                                throw IllegalStateException("分片下载不完整")
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    failure.compareAndSet(null, e)
-                } finally {
-                    conn?.disconnect()
-                }
-            }.apply { start() }
-        }
-        workers.forEach { it.join() }
-        val fail = failure.get()
-        if (fail != null) {
-            if (isCancelled()) throw fail
-            // Mirror/server chunking unreliable: whole file, one thread.
-            if (dest.exists()) dest.delete()
-            synchronized(progressLock) {
-                lastMs = System.currentTimeMillis(); lastDone = 0L
-                emaSpeed = 0.0
-            }
-            return singleThread()
-        }
-        report(total, total)
-        return total
-    }
+    ): Long = Downloader.download(
+        url, dest, expectedSize, isCancelled,
+        userAgent = "BodleVoice/${currentVersionName()}",
+        onProgress = onProgress)
 
     private fun sha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -2328,15 +2186,30 @@ class MainActivity : ComponentActivity() {
             val baseDone = done
             downloadingModel = true
             try {
-                downloadFileMultiThread(
-                    effective, part, size,
-                    isCancelled = { cancelModelDownload },
-                ) { d, _, speedBps ->
-                    val pct = ((baseDone + d) * 100 / total).toInt()
-                        .coerceIn(0, 100)
-                    setStatus("正在下载模型 $pct% · " +
-                        "%.1f MB/s（约 ${total / 1024 / 1024}MB，只下一次）…"
-                            .format(speedBps / 1024.0 / 1024.0))
+                fun fetch(fetchUrl: String) {
+                    if (part.exists()) part.delete()
+                    downloadFileMultiThread(
+                        fetchUrl, part, size,
+                        isCancelled = { cancelModelDownload },
+                    ) { d, _, speedBps ->
+                        val pct = ((baseDone + d) * 100 / total).toInt()
+                            .coerceIn(0, 100)
+                        setStatus("正在下载模型 $pct% · " +
+                            "%.1f MB/s（约 ${total / 1024 / 1024}MB，只下一次）…"
+                                .format(speedBps / 1024.0 / 1024.0))
+                    }
+                }
+                if (mirror.isBlank()) {
+                    fetch(url)
+                } else {
+                    try {
+                        fetch(effective)
+                    } catch (e: Exception) {
+                        if (cancelModelDownload) throw e
+                        // Dead mirror must not brick first use.
+                        setStatus("镜像下载失败，改直连下载模型…")
+                        fetch(url)
+                    }
                 }
             } catch (e: Exception) {
                 part.delete()
@@ -2446,38 +2319,123 @@ class MainActivity : ComponentActivity() {
         throw IllegalStateException("参考音频格式不对")
     }
 
+    /**
+     * Make script text speakable by ZipVoice: English words resolve
+     * through the lexicon's English IPA entries (added v1.3.15;
+     * without them English collapsed to noise), but digits/symbols
+     * have no pronunciation, so expand them. Digit runs read as
+     * Chinese digits inside Chinese text, English number words in
+     * English text.
+     */
+    private fun normalizeForTts(text: String): String {
+        var t = text.replace(Regex("\\s+"), " ").trim()
+        val hasCjk = t.any { it in '\u4e00'..'\u9fff' }
+        t = Regex("\\d+(\\.\\d+)?").replace(t) { m ->
+            val num = m.value
+            if (hasCjk) {
+                val digits = mapOf(
+                    '0' to "零", '1' to "一", '2' to "二", '3' to "三",
+                    '4' to "四", '5' to "五", '6' to "六", '7' to "七",
+                    '8' to "八", '9' to "九", '.' to "点")
+                num.map { digits[it] ?: "" }.joinToString("")
+            } else {
+                englishNumber(num)
+            }
+        }
+        t = t.replace("%", if (hasCjk) "百分之" else " percent ")
+            .replace("&", if (hasCjk) "和" else " and ")
+            .replace("@", if (hasCjk) "" else " at ")
+            .replace("_", " ")
+            .replace(Regex("[#*~^|\\\\/<>+=]"), " ")
+        return t.replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun englishNumber(num: String): String {
+        val ones = listOf("zero", "one", "two", "three", "four", "five",
+            "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+            "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+            "eighteen", "nineteen")
+        val tens = listOf("", "", "twenty", "thirty", "forty", "fifty",
+            "sixty", "seventy", "eighty", "ninety")
+        fun under1000(n: Int): String {
+            val parts = mutableListOf<String>()
+            if (n >= 100) {
+                parts += ones[n / 100] + " hundred"
+            }
+            val rest = n % 100
+            if (rest >= 20) {
+                parts += tens[rest / 10] +
+                    if (rest % 10 > 0) " " + ones[rest % 10] else ""
+            } else if (rest > 0 || parts.isEmpty()) {
+                parts += ones[rest]
+            }
+            return parts.joinToString(" ")
+        }
+        val (intPart, fracPart) = num.split(".").let {
+            it[0] to it.getOrElse(1) { "" }
+        }
+        val value = intPart.toLongOrNull()
+        val intWords = when {
+            value == null -> intPart.map { ones[it - '0'] }
+                .joinToString(" ")
+            value >= 1000000 -> under1000((value / 1000000).toInt()) +
+                " million" + if (value % 1000000 > 0) {
+                    " " + englishNumber((value % 1000000).toString())
+                } else ""
+            value >= 1000 -> under1000((value / 1000).toInt()) +
+                " thousand" + if (value % 1000 > 0) {
+                    " " + under1000((value % 1000).toInt())
+                } else ""
+            else -> under1000(value.toInt())
+        }
+        return if (fracPart.isEmpty()) intWords else {
+            intWords + " point " +
+                fracPart.map { ones[it - '0'] }.joinToString(" ")
+        }
+    }
+
     private fun splitText(text: String): List<String> {
-        val cleaned = text.replace(Regex("\\s+"), " ").trim()
+        val cleaned = normalizeForTts(text)
         if (cleaned.isEmpty()) return emptyList()
-        val sentences = Regex("(?<=[。！？!?；;…])|(?<=\\n)")
+        // Chinese sentence enders, plus English ". " (but not the
+        // decimal point in numbers, already expanded above).
+        val sentences = Regex("(?<=[。！？!?；;…])|(?<=\\.)\\s+|(?<=\\n)")
             .split(cleaned).map { it.trim() }.filter { it.isNotEmpty() }
         val chunks = mutableListOf<String>()
         var current = ""
+        fun flushCurrent() {
+            if (current.isNotEmpty()) { chunks.add(current); current = "" }
+        }
         for (s in sentences) {
             if (s.length > 90) {
-                if (current.isNotEmpty()) { chunks.add(current); current = "" }
-                // split very long sentence on commas
+                flushCurrent()
+                // Split very long sentences on commas, then on word
+                // boundaries (never mid-word: English chunks cut at
+                // 60 chars used to slice words in half).
                 var part = ""
                 for (piece in Regex("(?<=[，,、])").split(s)) {
-                    // A comma-less run can still be 200+ chars: hard
-                    // split it so the model never gets one huge chunk.
-                    val pieces = if (piece.length > 90) {
-                        piece.chunked(60)
-                    } else listOf(piece)
-                    for (pc in pieces) {
-                        if (part.length + pc.length > 90 && part.isNotEmpty()) {
-                            chunks.add(part); part = pc
-                        } else part += pc
+                    val words = piece.split(" ")
+                    for (word in words) {
+                        val pieces = if (word.length > 60) {
+                            word.chunked(60)
+                        } else listOf(word)
+                        for (pc in pieces) {
+                            val joined = if (part.isEmpty()) pc
+                                else "$part $pc"
+                            if (joined.length > 90 && part.isNotEmpty()) {
+                                chunks.add(part); part = pc
+                            } else part = joined
+                        }
                     }
                 }
                 if (part.isNotEmpty()) chunks.add(part)
             } else if (current.length + s.length <= 70) {
-                current += s
+                current = if (current.isEmpty()) s else "$current $s"
             } else {
-                chunks.add(current); current = s
+                flushCurrent(); current = s
             }
         }
-        if (current.isNotEmpty()) chunks.add(current)
+        flushCurrent()
         // Pure-punctuation chunks ("。。。") would generate a noise
         // segment; drop anything without a letter/digit.
         return chunks.filter { chunk ->
@@ -2812,8 +2770,10 @@ class MainActivity : ComponentActivity() {
     /**
      * 音效混响 (Schroeder: 4 damped combs + 2 allpasses, O(n)).
      * 0 录音室 dry no-op; 1 浴室 small/bright/short; 2 电影院 big/long;
-     * 3 广场 open echo taps; 4 酒吧 random room + soft ambient bed,
-     * reseeded every generation so no two takes sound alike. Returns
+     * 3 广场 open echo taps; 4 酒吧 synthesized background music
+     * (bass + chord pad + soft drums + pluck melody, random key/
+     * tempo/progression every generation) under a lightly reverbed
+     * voice. Returns
      * a possibly longer array so the reverb tail is not cut off.
      */
     private fun applyEffect(
@@ -2829,7 +2789,6 @@ class MainActivity : ComponentActivity() {
         var predelayMs: Float
         var tailSec: Float
         var echoTaps: List<Pair<Float, Float>> = emptyList()
-        var ambientLevel = 0f
         when (preset) {
             1 -> { // 浴室
                 roomScale = 0.55f; feedback = 0.62f; wet = 0.28f
@@ -2844,17 +2803,9 @@ class MainActivity : ComponentActivity() {
                 damp = 0.50f; predelayMs = 20f; tailSec = 1.4f
                 echoTaps = listOf(180f to 0.16f, 360f to 0.09f)
             }
-            else -> { // 酒吧: random every generation
-                roomScale = 0.8f + rnd.nextFloat() * 0.8f
-                feedback = 0.60f + rnd.nextFloat() * 0.20f
-                wet = 0.20f + rnd.nextFloat() * 0.15f
-                damp = 0.30f + rnd.nextFloat() * 0.30f
-                predelayMs = 10f + rnd.nextFloat() * 30f
-                tailSec = 1.6f
-                // ~1/3 of the first cut: at 0.004-0.010 (x8 in the
-                // mix) the bed measured -48..-40dBFS and was naked
-                // in pauses, rivalling 偷摸/低语 voice level.
-                ambientLevel = 0.0013f + rnd.nextFloat() * 0.002f
+            else -> { // 酒吧: light room; the music is mixed in below
+                roomScale = 1.0f; feedback = 0.55f; wet = 0.15f
+                damp = 0.40f; predelayMs = 15f; tailSec = 1.6f
             }
         }
         val tail = (sampleRate * tailSec).toInt()
@@ -2873,12 +2824,6 @@ class MainActivity : ComponentActivity() {
             Pair(FloatArray(len), intArrayOf(0))
         }
         val apGain = 0.5f
-        // 酒吧 ambient: leaky brown noise, heavily lowpassed, very low
-        // level with a slow swell — atmosphere, not 电流音.
-        var brown = 0f
-        var ambientLp = 0f
-        val lfoHz = 0.05f + rnd.nextFloat() * 0.10f
-        val lfoPhase = rnd.nextFloat() * 6.283f
         for (i in 0 until n) {
             val dry = if (i < x.size) x[i] else 0f
             val input = if (i - predelay in x.indices) x[i - predelay] else 0f
@@ -2905,17 +2850,10 @@ class MainActivity : ComponentActivity() {
                 val d = (sampleRate * ms / 1000f).toInt()
                 if (i - d in x.indices) echo += x[i - d] * gain
             }
-            var ambient = 0f
-            if (ambientLevel > 0f) {
-                brown = (brown + (rnd.nextFloat() * 2f - 1f) * 0.02f) * 0.998f
-                ambientLp += 0.03f * (brown - ambientLp)
-                val swell = 0.65f + 0.35f * kotlin.math.sin(
-                    6.283f * lfoHz * i / sampleRate + lfoPhase)
-                ambient = ambientLp * ambientLevel * 8f * swell
-            }
-            out[i] = dry * (1f - wet * 0.5f) + v * wet + echo + ambient
+            out[i] = dry * (1f - wet * 0.5f) + v * wet + echo
         }
-        // Fade the last 300ms so reverb/ambient tail does not stop
+        if (preset == 4) mixBarMusic(out, x, sampleRate, rnd)
+        // Fade the last 300ms so reverb/music tail does not stop
         // dead (audible as a cut-off rumble in 酒吧）.
         val fadeTail = minOf((sampleRate * 0.3f).toInt(), n)
         for (i in 0 until fadeTail) {
@@ -2933,6 +2871,169 @@ class MainActivity : ComponentActivity() {
             for (i in out.indices) out[i] *= scale
         }
         return out
+    }
+
+    /**
+     * 酒吧 background music, synthesized per generation (random key,
+     * tempo, progression, melody) and mixed under the voice in
+     * [out] (which already holds voice + light reverb, length =
+     * voice + tail). Pure DSP: chord pad (sine + soft harmonics,
+     * slow attack), bass line, soft kick/hat, pentatonic pluck
+     * melody. Sidechain ducking keeps it under the words; overall
+     * fade in/out; level targeted well below voice RMS so it reads
+     * as bar BGM, not a second speaker. No noise bed (the old
+     * brown-noise ambience was heard as rumble/电流音 in pauses).
+     */
+    private fun mixBarMusic(
+        out: FloatArray, voice: FloatArray, sampleRate: Int,
+        rnd: java.util.Random,
+    ) {
+        val n = out.size
+        val music = FloatArray(n)
+        // Random minor key (A2..E3 roots) and tempo.
+        val rootMidi = 45 + rnd.nextInt(8)
+        val bpm = 72f + rnd.nextFloat() * 24f
+        val beatSec = 60f / bpm
+        val barSec = beatSec * 4f
+        // Progressions as semitone offsets from root (minor key):
+        // i-VI-III-VII, i-iv-VI-V, ii-V-i-VI (jazzy), i-VII-VI-VII.
+        val progressions = listOf(
+            listOf(0, 8, 3, 10),
+            listOf(0, 5, 8, 7),
+            listOf(2, 7, 0, 8),
+            listOf(0, 10, 8, 10),
+        )
+        val progression = progressions[rnd.nextInt(progressions.size)]
+        // Chord quality per offset: minor for i/iv/ii, major else.
+        fun chordTones(offset: Int): List<Int> {
+            val minor = offset == 0 || offset == 5 || offset == 2
+            return if (minor) listOf(0, 3, 7, 10) else listOf(0, 4, 7, 11)
+        }
+        fun freq(midi: Int): Double =
+            440.0 * Math.pow(2.0, (midi - 69) / 12.0)
+        fun addTone(
+            startSec: Float, durSec: Float, midi: Int, amp: Float,
+            attackSec: Float, decayPow: Float, harmonics: Float,
+        ) {
+            val start = (startSec * sampleRate).toInt()
+            val len = (durSec * sampleRate).toInt()
+            if (start >= n) return
+            val f = freq(midi)
+            val attack = maxOf(1, (attackSec * sampleRate).toInt())
+            for (i in 0 until len) {
+                val idx = start + i
+                if (idx >= n) break
+                val t = i.toFloat() / sampleRate
+                val env = if (i < attack) {
+                    val a = i.toFloat() / attack
+                    a * a * (3f - 2f * a)
+                } else {
+                    Math.pow(
+                        (1f - (i - attack).toFloat() /
+                            maxOf(1, len - attack)).toDouble(),
+                        decayPow.toDouble()).toFloat()
+                }
+                val phase = 2.0 * Math.PI * f * t
+                val v = kotlin.math.sin(phase) +
+                    harmonics * kotlin.math.sin(2.0 * phase) +
+                    harmonics * 0.4f * kotlin.math.sin(3.0 * phase)
+                music[idx] += (amp * env * v).toFloat()
+            }
+        }
+        val totalSec = n.toFloat() / sampleRate
+        var barStart = 0f
+        var barIndex = 0
+        val pentatonic = listOf(0, 3, 5, 7, 10, 12, 15)
+        while (barStart < totalSec) {
+            val offset = progression[barIndex % progression.size]
+            val chordRoot = rootMidi + 12 + offset
+            // Pad: whole-bar chord, slow attack, quiet.
+            for (tone in chordTones(offset)) {
+                addTone(barStart, barSec * 1.05f, chordRoot + tone,
+                    amp = 0.016f, attackSec = 0.4f, decayPow = 0.6f,
+                    harmonics = 0.25f)
+            }
+            // Bass: root on 1 and 3, fifth/octave walk on 4.
+            addTone(barStart, beatSec * 1.8f, rootMidi + offset,
+                amp = 0.05f, attackSec = 0.01f, decayPow = 1.6f,
+                harmonics = 0.35f)
+            addTone(barStart + beatSec * 2f, beatSec * 1.4f,
+                rootMidi + offset, amp = 0.045f, attackSec = 0.01f,
+                decayPow = 1.6f, harmonics = 0.35f)
+            addTone(barStart + beatSec * 3f, beatSec * 0.9f,
+                rootMidi + offset + if (rnd.nextBoolean()) 7 else 12,
+                amp = 0.035f, attackSec = 0.01f, decayPow = 1.8f,
+                harmonics = 0.3f)
+            // Soft kick on 1/3, hat ticks on offbeats (filtered
+            // short noise at very low level, not a noise bed).
+            for (beat in listOf(0f, 2f)) {
+                val start = ((barStart + beat * beatSec) *
+                    sampleRate).toInt()
+                val len = (0.12f * sampleRate).toInt()
+                for (i in 0 until len) {
+                    val idx = start + i
+                    if (idx >= n) break
+                    val t = i.toFloat() / sampleRate
+                    val f = 110.0 - 55.0 * (i.toFloat() / len)
+                    val env = Math.exp(-t * 28.0)
+                    music[idx] += (0.05 * env *
+                        kotlin.math.sin(2.0 * Math.PI * f * t)).toFloat()
+                }
+            }
+            for (beat in listOf(0.5f, 1.5f, 2.5f, 3.5f)) {
+                if (rnd.nextFloat() < 0.25f) continue
+                val start = ((barStart + beat * beatSec) *
+                    sampleRate).toInt()
+                val len = (0.03f * sampleRate).toInt()
+                var lp = 0f
+                for (i in 0 until len) {
+                    val idx = start + i
+                    if (idx >= n) break
+                    val noise = rnd.nextFloat() * 2f - 1f
+                    lp += 0.55f * (noise - lp)
+                    val env = 1f - i.toFloat() / len
+                    music[idx] += (noise - lp) * 0.012f * env * env
+                }
+            }
+            // Pluck melody: sparse pentatonic notes on eighth grid.
+            for (eighth in 0 until 8) {
+                if (rnd.nextFloat() < 0.55f) continue
+                val note = rootMidi + 24 + offset +
+                    pentatonic[rnd.nextInt(pentatonic.size)]
+                addTone(barStart + eighth * beatSec / 2f,
+                    beatSec * (0.8f + rnd.nextFloat() * 0.8f), note,
+                    amp = 0.02f, attackSec = 0.005f, decayPow = 2.2f,
+                    harmonics = 0.45f)
+            }
+            barStart += barSec
+            barIndex++
+        }
+        // Normalize music RMS to a fixed bed level, then duck under
+        // the voice envelope and fade in/out.
+        var sumSq = 0.0
+        for (v in music) sumSq += v.toDouble() * v
+        val rms = kotlin.math.sqrt(sumSq / maxOf(1, n)).toFloat()
+        val targetRms = 0.032f + rnd.nextFloat() * 0.01f
+        val gain = if (rms > 0.0001f) targetRms / rms else 0f
+        val fadeIn = (0.6f * sampleRate).toInt()
+        val fadeOut = (1.2f * sampleRate).toInt()
+        var voiceEnv = 0f
+        val envAttack = 1f - kotlin.math.exp(-1f / (0.01f * sampleRate))
+        val envRelease = 1f - kotlin.math.exp(-1f / (0.25f * sampleRate))
+        for (i in 0 until n) {
+            val v = if (i < voice.size) kotlin.math.abs(voice[i]) else 0f
+            voiceEnv += (if (v > voiceEnv) envAttack else envRelease) *
+                (v - voiceEnv)
+            // Duck to ~45% while speaking, full in pauses/tail.
+            val duck = 1f - 0.55f *
+                (voiceEnv / (voiceEnv + 0.08f))
+            var fade = 1f
+            if (i < fadeIn) fade = i.toFloat() / fadeIn
+            if (i > n - fadeOut) {
+                fade = minOf(fade, (n - i).toFloat() / fadeOut)
+            }
+            out[i] += music[i] * gain * duck * fade
+        }
     }
 
     private fun polishAudio(x: FloatArray, sampleRate: Int) {
@@ -3147,6 +3248,7 @@ class MainActivity : ComponentActivity() {
             if (::playBtn.isInitialized) playBtn.text = "▶ 播放"
         }
         fabPlayReady = false
+        regenFab?.visibility = View.GONE
         generateFab?.apply {
             setText("🎙")
             contentDescription = "生成配音"
@@ -3157,13 +3259,18 @@ class MainActivity : ComponentActivity() {
 
     private fun setFabPlayReady() {
         fabPlayReady = true
+        regenFab?.apply {
+            visibility = if (currentPage == 0) View.VISIBLE else View.GONE
+            isEnabled = true
+            setAlpha(1f)
+        }
         generateFab?.apply {
             setText("▶")
             contentDescription = "播放配音，长按下载"
             isEnabled = true
             setAlpha(1f)
         }
-        toast("生成好了，点 ▶ 播放，长按下载")
+        toast("生成好了，点 ▶ 播放，长按下载，↻ 重新生成")
     }
 
     /** Keep the floating button + result-card button in sync. */
@@ -3223,6 +3330,7 @@ class MainActivity : ComponentActivity() {
         // play/share are disabled so they cannot grab the half-written
         // last.mp3 or queue behind this generation with a stale name.
         generateFab?.apply { isEnabled = true; setAlpha(0.6f); setText("◌") }
+        regenFab?.apply { isEnabled = false; setAlpha(0.45f) }
         if (::playBtn.isInitialized) { playBtn.isEnabled = false; playBtn.alpha = 0.45f }
         if (::shareIconBtn.isInitialized) {
             shareIconBtn.isEnabled = false; shareIconBtn.alpha = 0.45f
@@ -3335,6 +3443,7 @@ class MainActivity : ComponentActivity() {
                     // (named from generatedScript, so no mismatch).
                     if (genDirty) {
                         fabPlayReady = false
+                        regenFab?.visibility = View.GONE
                         generateFab?.apply {
                             setText("🎙"); isEnabled = true; setAlpha(1f)
                             contentDescription = "生成配音"
@@ -3361,6 +3470,7 @@ class MainActivity : ComponentActivity() {
                 generationBusy = false
                 runOnUiThread {
                     if (!fabPlayReady) {
+                        regenFab?.visibility = View.GONE
                         // Direct restore (resetFabToGenerate would see
                         // generating=false now, but keep it explicit).
                         generateFab?.apply {
@@ -3539,6 +3649,41 @@ class MainActivity : ComponentActivity() {
     }
 
 
+
+    /**
+     * ASR for clone reference text with honest first-use download
+     * UX: real percent + speed in [statusView], tap the status to
+     * cancel, and failures are returned as an error string for the
+     * caller to show (never silently swallowed into empty text).
+     * Returns heard text to error-or-null.
+     */
+    private fun transcribeForClone(
+        wav: File, statusView: TextView,
+    ): Pair<String, String?> {
+        cancelCloneDownload = false
+        runOnUiThread {
+            statusView.setOnClickListener {
+                cancelCloneDownload = true
+                statusView.text = "正在取消下载…"
+            }
+        }
+        return try {
+            val heard = Asr.transcribeWav(
+                this, wav,
+                isCancelled = { cancelCloneDownload },
+            ) { msg ->
+                runOnUiThread {
+                    statusView.text = "$msg（点这里取消）"
+                }
+            }
+            heard to null
+        } catch (e: Exception) {
+            "" to (e.message ?: "识别失败")
+        } finally {
+            runOnUiThread { statusView.setOnClickListener(null) }
+        }
+    }
+
     // ------------------------------------------------------------ douyin
     private var douyinVideo: DouyinVideo? = null
     private var parseResultCard: LinearLayout? = null
@@ -3549,37 +3694,124 @@ class MainActivity : ComponentActivity() {
     private var voiceStatus: TextView? = null
     private var douyinBusy = false
 
-    /** Long-press on a voice card: jump to its Douyin video/author.
-     *  Voices extracted before douyin_url was stored have no link:
-     *  backfill from parse history by author/title match, and if
-     *  that fails offer pasting the link once (saved on the voice). */
+    /** Long-press on a voice card: jump to the author's Douyin
+     *  homepage. Opening https://www.douyin.com/user/<sec_uid>
+     *  with the Douyin package set lands on a blank/verify page for
+     *  some authors, so try the app schemes first
+     *  (snssdk1128:// / aweme:// user/profile/<sec_uid>), then the
+     *  https homepage (app, then browser), then the stored share/
+     *  video link. Voices extracted before links were stored are
+     *  backfilled from parse history, else offered paste-a-link. */
     private fun openVoiceDouyin(voice: Voice) {
         var url = voice.douyinUrl.trim()
-        if (url.isEmpty()) {
-            url = backfillDouyinUrl(voice)
+        var secUid = voice.douyinSecUid.trim()
+        if (url.isEmpty() && secUid.isEmpty()) {
+            val backfilled = backfillDouyinUrl(voice)
+            url = backfilled.first
+            secUid = backfilled.second
         }
-        if (url.isEmpty()) {
+        if (secUid.isEmpty()) secUid = secUidFromUrl(url)
+        if (url.isEmpty() && secUid.isEmpty()) {
             showPasteDouyinSheet(voice)
             return
         }
-        // Prefer the Douyin app, fall back to the browser.
-        try {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                setPackage("com.ss.android.ugc.aweme")
-            })
-            return
-        } catch (e: Exception) { /* app missing, try generic */ }
-        try {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        } catch (e: Exception) {
-            toast("打不开抖音链接：${e.message}")
+        val attempts = mutableListOf<Pair<String, Boolean>>()
+        if (secUid.isNotEmpty()) {
+            attempts += "snssdk1128://user/profile/$secUid" to true
+            attempts += "aweme://user/profile/$secUid" to true
+            attempts += "https://www.douyin.com/user/$secUid" to true
+            attempts += "https://www.douyin.com/user/$secUid" to false
         }
+        if (url.isNotEmpty() &&
+            attempts.none { it.first == url }) {
+            attempts += url to true
+            attempts += url to false
+        }
+        for ((target, inApp) in attempts) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW,
+                    Uri.parse(target)).apply {
+                    if (inApp) setPackage("com.ss.android.ugc.aweme")
+                })
+                return
+            } catch (e: Exception) { /* try next route */ }
+        }
+        showDouyinOpenFailedSheet(voice, url.ifEmpty {
+            "https://www.douyin.com/user/$secUid"
+        })
+    }
+
+    private fun secUidFromUrl(url: String): String =
+        Regex("""/user/([^/?#\s]+)""").find(url)?.groupValues?.get(1)
+            ?.let { Uri.decode(it) } ?: ""
+
+    /** All jump routes failed: say so plainly and offer copying
+     *  the link (paste into Douyin search/browser manually). */
+    private fun showDouyinOpenFailedSheet(voice: Voice, url: String) {
+        val green = accentColor()
+        val sheetBg = if (darkMode) Color.parseColor("#101013")
+            else Color.WHITE
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(sheetBg, 28, strokeColor())
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+        }
+        content.addView(label("打不开抖音首页", 20f, bold = true))
+        content.addView(label(
+            "「${voice.name}」的抖音首页没能打开（抖音 App 可能没装，" +
+                "或链接失效）。可以复制链接，粘贴到抖音或浏览器打开。\n$url",
+            14f, color = subColor()).apply { setPadding(0, dp(8), 0, 0) })
+        lateinit var dialog: android.app.Dialog
+        content.addView(Button(this).apply {
+            text = "复制链接"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(onAccentColor())
+            background = rounded(green, 28)
+            stateListAnimator = null
+            setOnClickListener {
+                val cm = getSystemService(
+                    android.content.Context.CLIPBOARD_SERVICE)
+                    as android.content.ClipboardManager
+                cm.setPrimaryClip(
+                    android.content.ClipData.newPlainText("抖音链接", url))
+                toast("链接已复制")
+                dialog.dismiss()
+            }
+        }, LinearLayout.LayoutParams(-1, dp(54)).apply {
+            topMargin = dp(16)
+        })
+        content.addView(Button(this).apply {
+            text = "重新粘贴链接"
+            textSize = 16f
+            setTextColor(textColor())
+            background = rounded(innerColor(), 28, strokeColor())
+            stateListAnimator = null
+            setOnClickListener {
+                dialog.dismiss()
+                showPasteDouyinSheet(voice)
+            }
+        }, LinearLayout.LayoutParams(-1, dp(54)).apply {
+            topMargin = dp(12)
+        })
+        dialog = android.app.Dialog(this).apply {
+            setContentView(content)
+            window?.apply {
+                setBackgroundDrawable(
+                    android.graphics.drawable.ColorDrawable(
+                        Color.TRANSPARENT))
+                setGravity(Gravity.BOTTOM)
+                setLayout(-1, WindowManager.LayoutParams.WRAP_CONTENT)
+                setDimAmount(0.65f)
+            }
+        }
+        dialog.show()
     }
 
     /** Match a link-less voice against parse history (author name ==
      *  voice name, or voice name inside the video title) and persist
-     *  the found link onto the voice. Returns "" when no match. */
-    private fun backfillDouyinUrl(voice: Voice): String {
+     *  the found link + sec_uid onto the voice. */
+    private fun backfillDouyinUrl(voice: Voice): Pair<String, String> {
         try {
             val hist = org.json.JSONArray(
                 prefs().getString("parse_history", "[]"))
@@ -3587,26 +3819,32 @@ class MainActivity : ComponentActivity() {
                 val o = hist.optJSONObject(i) ?: continue
                 val author = o.optString("author").trim()
                 val title = o.optString("title")
-                val match = (author.isNotEmpty() && author == voice.name.trim()) ||
-                    (voice.name.isNotBlank() && title.contains(voice.name.trim()))
+                val match = (author.isNotEmpty() &&
+                    author == voice.name.trim()) ||
+                    (voice.name.isNotBlank() &&
+                        title.contains(voice.name.trim()))
                 if (!match) continue
                 val url = listOf(
                     o.optString("author_url"), o.optString("page_url"),
                     o.optString("share_url"),
                     extractUrl(o.optString("link")),
                 ).firstOrNull { it.isNotBlank() } ?: continue
-                saveDouyinUrlForVoice(voice, url)
-                return url
+                val secUid = o.optString("sec_uid")
+                    .ifEmpty { secUidFromUrl(url) }
+                saveDouyinUrlForVoice(voice, url, secUid)
+                return url to secUid
             }
         } catch (e: Exception) { /* ignore */ }
-        return ""
+        return "" to ""
     }
 
     private fun extractUrl(text: String): String =
         Regex("""https?://[^\s，。；、]+""").find(text)?.value
             ?.trimEnd('/', ' ', '。') ?: ""
 
-    private fun saveDouyinUrlForVoice(voice: Voice, url: String) {
+    private fun saveDouyinUrlForVoice(
+        voice: Voice, url: String, secUid: String = "",
+    ) {
         try {
             val arr = org.json.JSONArray(
                 prefs().getString("custom_voices", "[]"))
@@ -3614,9 +3852,12 @@ class MainActivity : ComponentActivity() {
                 val o = arr.optJSONObject(i) ?: continue
                 if (o.optString("path") == voice.assetPath) {
                     o.put("douyin_url", url)
+                    val sec = secUid.ifEmpty { secUidFromUrl(url) }
+                    if (sec.isNotEmpty()) o.put("douyin_sec_uid", sec)
                 }
             }
-            prefs().edit().putString("custom_voices", arr.toString()).apply()
+            prefs().edit().putString("custom_voices", arr.toString())
+                .apply()
         } catch (e: Exception) { /* ignore */ }
     }
 
@@ -3712,7 +3953,8 @@ class MainActivity : ComponentActivity() {
                     custom.add(Voice(
                         o.optString("name"), path, o.optString("text"),
                         o.optString("avatar"), o.optString("emotion"),
-                        o.optString("douyin_url")))
+                        o.optString("douyin_url"),
+                        o.optString("douyin_sec_uid")))
                 }
             }
         } catch (e: Exception) { /* ignore */ }
@@ -3730,6 +3972,7 @@ class MainActivity : ComponentActivity() {
                 put("page_url", video.pageUrl)
                 put("author_url", video.authorUrl)
                 put("share_url", video.shareUrl)
+                put("sec_uid", video.secUid)
             })
             for (i in 0 until arr.length()) {
                 if (kept.length() >= 20) break
@@ -3911,13 +4154,11 @@ class MainActivity : ComponentActivity() {
                     } catch (e: Exception) { null }
                 }
                 runOnUiThread { statusView.text = "正在识别视频里说的话（首次需下载识别模型）…" }
-                val heard = try {
-                    Asr.transcribeWav(this, wav) { pct ->
-                        runOnUiThread { statusView.text = "正在下载语音识别模型 $pct%（只下一次）…" }
-                    }
-                } catch (e: Exception) { "" }
+                val (heard, asrError) = transcribeForClone(wav, statusView)
                 runOnUiThread {
-                    statusView.text = "声音已提取，确认名字和参考文字后添加。"
+                    statusView.text = if (asrError != null) {
+                        "声音已提取，但识别失败：$asrError。参考文字请手动填写视频里说的话。"
+                    } else "声音已提取，确认名字和参考文字后添加。"
                     showExtractSheet(video, wav, heard, statusView, avatarFile)
                 }
             } catch (e: Exception) {
@@ -3933,7 +4174,8 @@ class MainActivity : ComponentActivity() {
         // Long-press jumps to the author's Douyin homepage first;
         // video page / original share link only as fallback.
         douyinUrl = video.authorUrl.ifEmpty { video.pageUrl }
-            .ifEmpty { video.shareUrl })
+            .ifEmpty { video.shareUrl },
+        douyinSecUid = video.secUid)
 
     /**
      * Rough emotion guess for a clone reference WAV (24kHz mono):
@@ -4120,6 +4362,7 @@ class MainActivity : ComponentActivity() {
     private fun showVoiceSheet(
         defaultName: String, wav: File, heardText: String, statusView: TextView,
         avatarFile: File? = null, douyinUrl: String = "",
+        douyinSecUid: String = "",
     ) {
         var chosenEmotion = analyzeEmotion(wav, heardText)
         val green = accentColor()
@@ -4204,6 +4447,9 @@ class MainActivity : ComponentActivity() {
                     put("text", refText)
                     put("emotion", chosenEmotion)
                     if (douyinUrl.isNotEmpty()) put("douyin_url", douyinUrl)
+                    if (douyinSecUid.isNotEmpty()) {
+                        put("douyin_sec_uid", douyinSecUid)
+                    }
                     if (avatarFile != null) put("avatar", avatarFile.absolutePath)
                 })
                 // New voice becomes the selected one right away. Index
@@ -4398,13 +4644,11 @@ class MainActivity : ComponentActivity() {
             if (dialog.isShowing) dialog.dismiss()
             statusView.text = "录音完成，正在识别说的话…"
         }
-        val heard = try {
-            Asr.transcribeWav(this, wav) { pct ->
-                runOnUiThread { statusView.text = "正在下载语音识别模型 $pct%（只下一次）…" }
-            }
-        } catch (e: Exception) { "" }
+        val (heard, asrError) = transcribeForClone(wav, statusView)
         runOnUiThread {
-            statusView.text = "确认名字和参考文字后添加音色。"
+            statusView.text = if (asrError != null) {
+                "识别失败：$asrError。参考文字请手动填写你说的话。"
+            } else "确认名字和参考文字后添加音色。"
             showVoiceSheet("我的录音", wav, heard, statusView)
         }
     }
@@ -4453,13 +4697,11 @@ class MainActivity : ComponentActivity() {
                 Douyin.extractReferenceWav(src, wav)
                 src.delete()
                 runOnUiThread { statusView.text = "正在识别音频里说的话…" }
-                val heard = try {
-                    Asr.transcribeWav(this, wav) { pct ->
-                        runOnUiThread { statusView.text = "正在下载语音识别模型 $pct%（只下一次）…" }
-                    }
-                } catch (e: Exception) { "" }
+                val (heard, asrError) = transcribeForClone(wav, statusView)
                 runOnUiThread {
-                    statusView.text = "确认名字和参考文字后添加音色。"
+                    statusView.text = if (asrError != null) {
+                        "识别失败：$asrError。参考文字请手动填写音频里说的话。"
+                    } else "确认名字和参考文字后添加音色。"
                     showVoiceSheet("上传音色", wav, heard, statusView)
                 }
             } catch (e: Exception) {
@@ -4517,6 +4759,10 @@ class MainActivity : ComponentActivity() {
                             }
                             if (o.optString("douyin_url").isNotEmpty()) {
                                 put("douyin_url", o.optString("douyin_url"))
+                            }
+                            if (o.optString("douyin_sec_uid").isNotEmpty()) {
+                                put("douyin_sec_uid",
+                                    o.optString("douyin_sec_uid"))
                             }
                             if (avatarEntry.isNotEmpty()) put("avatar", avatarEntry)
                         })
@@ -4715,6 +4961,10 @@ class MainActivity : ComponentActivity() {
                         }
                         if (o.optString("douyin_url").isNotEmpty()) {
                             put("douyin_url", o.optString("douyin_url"))
+                        }
+                        if (o.optString("douyin_sec_uid").isNotEmpty()) {
+                            put("douyin_sec_uid",
+                                o.optString("douyin_sec_uid"))
                         }
                         if (avatarDest != null) put("avatar", avatarDest.absolutePath)
                     })
@@ -5127,6 +5377,7 @@ class MainActivity : ComponentActivity() {
             val name: String, val assetPath: String, val referenceText: String,
             val avatarPath: String = "", val emotion: String = "",
             val douyinUrl: String = "",
+            val douyinSecUid: String = "",
         )
 
     }
