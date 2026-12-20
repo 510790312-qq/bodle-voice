@@ -12,8 +12,8 @@ android {
         applicationId = "com.bodle.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 34
-        versionName = "1.3.10"
+        versionCode = 35
+        versionName = "1.3.11"
 
         // sherpa-onnx AAR ships several ABIs; phones are arm64-v8a.
         ndk {
@@ -30,6 +30,22 @@ android {
                 keyAlias = System.getenv("KEY_ALIAS") ?: "bodle"
                 keyPassword = System.getenv("KEY_PASSWORD")
             }
+        }
+    }
+
+    // Dual package (v1.3.11): full bundles the ~176MB ZipVoice model in
+    // assets; lite excludes the .onnx files (~20MB APK) and downloads the
+    // model once on first generation into filesDir/model. Same
+    // applicationId/signing/version, so the two install over each other.
+    flavorDimensions += "package"
+    productFlavors {
+        create("full") {
+            dimension = "package"
+            buildConfigField("Boolean", "LITE", "false")
+        }
+        create("lite") {
+            dimension = "package"
+            buildConfigField("Boolean", "LITE", "true")
         }
     }
 
@@ -59,12 +75,15 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     // Model files must stay uncompressed so the native code can read
     // them straight from the APK assets.
     androidResources {
         noCompress += listOf("onnx", "wav", "txt")
+        // Built-in voices removed v1.3.11: reference WAVs never ship.
+        ignoreAssetsPattern = "reference*.wav:reference*.wav.b64"
     }
 
     packaging {

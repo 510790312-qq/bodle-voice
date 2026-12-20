@@ -3,7 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 MODEL_DIR=app/src/main/assets/model
-mkdir -p "$MODEL_DIR" app/libs /tmp/bodle-voice-dl
+FULL_MODEL_DIR=app/src/full/assets/model
+mkdir -p "$MODEL_DIR" "$FULL_MODEL_DIR" app/libs /tmp/bodle-voice-dl
 cd /tmp/bodle-voice-dl
 curl -L --fail -o model.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia.tar.bz2
 tar xf model.tar.bz2
@@ -11,19 +12,17 @@ curl -L --fail -o vocoder.onnx https://github.com/k2-fsa/sherpa-onnx/releases/do
 curl -L --fail -o sherpa-onnx-2.0.4.aar https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar
 curl -L --fail -o jump3r-1.0.5.jar https://repo1.maven.org/maven2/de/sciss/jump3r/1.0.5/jump3r-1.0.5.jar
 cd - > /dev/null
+# Model .onnx files go to the full flavor only; lite downloads them
+# on first use. tokens/lexicon stay in main (both packages).
 cp /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/encoder.int8.onnx \
    /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/decoder.int8.onnx \
-   /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/tokens.txt \
+   "$FULL_MODEL_DIR/"
+cp /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/tokens.txt \
    /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/lexicon.txt \
    "$MODEL_DIR/"
-cp /tmp/bodle-voice-dl/vocoder.onnx "$MODEL_DIR/"
+cp /tmp/bodle-voice-dl/vocoder.onnx "$FULL_MODEL_DIR/"
 cp /tmp/bodle-voice-dl/sherpa-onnx-2.0.4.aar app/libs/
 cp /tmp/bodle-voice-dl/jump3r-1.0.5.jar app/libs/
-# reference.wav is stored base64-encoded in git (binary); decode it if missing
-for ref in reference reference-goutou reference-menghuhu reference-danta reference-xiaoqi reference-zuozuo reference-chizi reference-nazi reference-kunle; do
-  if [ ! -f "$MODEL_DIR/$ref.wav" ] && [ -f "$MODEL_DIR/$ref.wav.b64" ]; then
-    base64 -d "$MODEL_DIR/$ref.wav.b64" > "$MODEL_DIR/$ref.wav"
-  fi
-done
+# Built-in voices removed in v1.3.11: no reference WAVs to decode.
 
 echo "assets ready"
