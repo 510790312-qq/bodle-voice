@@ -24,7 +24,8 @@ data class DouyinVideo(
     val pageUrl: String = "",   // canonical video page
     val authorUrl: String = "", // author homepage when known
     val shareUrl: String = "",  // original pasted share link
-    val secUid: String = "",    // raw author sec_uid for app schemes
+    val secUid: String = "",    // raw author sec_uid (https homepage)
+    val authorUid: String = "", // numeric author uid (app scheme)
 )
 
 object Douyin {
@@ -148,6 +149,8 @@ object Douyin {
                     shareUrl = shareUrl,
                     secUid = Regex(""""sec_uid"\s*:\s*"([^"]+)"""")
                         .find(html)?.groupValues?.get(1) ?: "",
+                    authorUid = Regex(""""author"\s*:\s*\{[^}]*?"uid"\s*:\s*"?(\d{5,})""")
+                        .find(html)?.groupValues?.get(1) ?: "",
                 )
             }
             throw IllegalStateException("解析失败，抖音返回了验证页，关掉 VPN 或换个网络再试")
@@ -173,6 +176,8 @@ object Douyin {
         val cover = videoObj.optJSONObject("cover")?.optJSONArray("url_list")?.optString(0)
         val authorObj = video.optJSONObject("author")
         val secUid = authorObj?.optString("sec_uid").orEmpty()
+        val authorUid = authorObj?.opt("uid")?.toString()
+            ?.takeIf { it.all(Char::isDigit) }.orEmpty()
         val avatar = listOf("avatar_medium", "avatar_thumb", "avatar_large")
             .firstNotNullOfOrNull { key ->
                 authorObj?.optJSONObject(key)?.optJSONArray("url_list")
@@ -196,6 +201,7 @@ object Douyin {
             } else "",
             shareUrl = shareUrl,
             secUid = secUid,
+            authorUid = authorUid,
         )
     }
 

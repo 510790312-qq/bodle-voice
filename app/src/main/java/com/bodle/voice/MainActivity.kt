@@ -3913,44 +3913,53 @@ class MainActivity : ComponentActivity() {
     private var douyinBusy = false
 
     /** Long-press on a voice card: jump to the author's Douyin
-     *  homepage. Opening https://www.douyin.com/user/<sec_uid>
-     *  with the Douyin package set lands on a blank/verify page for
-     *  some authors, so try the app schemes first
-     *  (snssdk1128:// / aweme:// user/profile/<sec_uid>), then the
-     *  https homepage (app, then browser), then the stored share/
-     *  video link. Voices extracted before links were stored are
-     *  backfilled from parse history, else offered paste-a-link. */
+     *  homepage. The app scheme snssdk1128://user/profile/<id>
+     *  needs the numeric uid; passing the sec_uid opens a blank
+     *  page. Numeric uid -> scheme; else https homepage via the
+     *  Douyin package, then a chooser, then the share/video link.
+     *  Voices extracted before links were stored are backfilled
+     *  from parse history, else offered paste-a-link. */
     private fun openVoiceDouyin(voice: Voice) {
         var url = voice.douyinUrl.trim()
         var secUid = voice.douyinSecUid.trim()
-        if (url.isEmpty() && secUid.isEmpty()) {
+        var uid = voice.douyinUid.trim()
+        if (url.isEmpty() && secUid.isEmpty() && uid.isEmpty()) {
             val backfilled = backfillDouyinUrl(voice)
-            url = backfilled.first
-            secUid = backfilled.second
+            url = backfilled[0]; secUid = backfilled[1]; uid = backfilled[2]
         }
         if (secUid.isEmpty()) secUid = secUidFromUrl(url)
-        if (url.isEmpty() && secUid.isEmpty()) {
+        if (url.isEmpty() && secUid.isEmpty() && uid.isEmpty()) {
             showPasteDouyinSheet(voice)
             return
         }
-        val attempts = mutableListOf<Pair<String, Boolean>>()
+        // snssdk1128://user/profile/<id> takes the NUMERIC uid;
+        // feeding it the sec_uid (MS4w...) opens a blank page, which
+        // is what users hit. Only use the scheme with a numeric uid;
+        // otherwise the https homepage (Douyin package first, then
+        // a chooser so a browser can take it), then the share link.
+        val attempts = mutableListOf<Pair<String, Int>>()
+        if (uid.isNotEmpty() && uid.all(Char::isDigit)) {
+            attempts += "snssdk1128://user/profile/$uid" to 1
+        }
         if (secUid.isNotEmpty()) {
-            attempts += "snssdk1128://user/profile/$secUid" to true
-            attempts += "aweme://user/profile/$secUid" to true
-            attempts += "https://www.douyin.com/user/$secUid" to true
-            attempts += "https://www.douyin.com/user/$secUid" to false
+            attempts += "https://www.douyin.com/user/$secUid" to 1
+            attempts += "https://www.douyin.com/user/$secUid" to 2
         }
-        if (url.isNotEmpty() &&
-            attempts.none { it.first == url }) {
-            attempts += url to true
-            attempts += url to false
+        if (url.isNotEmpty() && attempts.none { it.first == url }) {
+            attempts += url to 1
+            attempts += url to 2
         }
-        for ((target, inApp) in attempts) {
+        for ((target, mode) in attempts) {
             try {
-                startActivity(Intent(Intent.ACTION_VIEW,
-                    Uri.parse(target)).apply {
-                    if (inApp) setPackage("com.ss.android.ugc.aweme")
-                })
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(target))
+                when (mode) {
+                    1 -> {
+                        intent.setPackage("com.ss.android.ugc.aweme")
+                        startActivity(intent)
+                    }
+                    else -> startActivity(
+                        Intent.createChooser(intent, "打开抖音首页"))
+                }
                 return
             } catch (e: Exception) { /* try next route */ }
         }
@@ -4029,7 +4038,7 @@ class MainActivity : ComponentActivity() {
     /** Match a link-less voice against parse history (author name ==
      *  voice name, or voice name inside the video title) and persist
      *  the found link + sec_uid onto the voice. */
-    private fun backfillDouyinUrl(voice: Voice): Pair<String, String> {
+    private fun backfillDouyinUrl(voice: Voice): List<String> {
         try {
             val hist = org.json.JSONArray(
                 prefs().getString("parse_history", "[]"))
@@ -4049,11 +4058,12 @@ class MainActivity : ComponentActivity() {
                 ).firstOrNull { it.isNotBlank() } ?: continue
                 val secUid = o.optString("sec_uid")
                     .ifEmpty { secUidFromUrl(url) }
-                saveDouyinUrlForVoice(voice, url, secUid)
-                return url to secUid
+                val uid = o.optString("uid")
+                saveDouyinUrlForVoice(voice, url, secUid, uid)
+                return listOf(url, secUid, uid)
             }
         } catch (e: Exception) { /* ignore */ }
-        return "" to ""
+        return listOf("", "", "")
     }
 
     private fun extractUrl(text: String): String =
@@ -4062,6 +4072,7 @@ class MainActivity : ComponentActivity() {
 
     private fun saveDouyinUrlForVoice(
         voice: Voice, url: String, secUid: String = "",
+        uid: String = "",
     ) {
         try {
             val arr = org.json.JSONArray(
@@ -4072,6 +4083,7 @@ class MainActivity : ComponentActivity() {
                     o.put("douyin_url", url)
                     val sec = secUid.ifEmpty { secUidFromUrl(url) }
                     if (sec.isNotEmpty()) o.put("douyin_sec_uid", sec)
+                    if (uid.isNotEmpty()) o.put("douyin_uid", uid)
                 }
             }
             prefs().edit().putString("custom_voices", arr.toString())
@@ -4172,7 +4184,8 @@ class MainActivity : ComponentActivity() {
                         o.optString("name"), path, o.optString("text"),
                         o.optString("avatar"), o.optString("emotion"),
                         o.optString("douyin_url"),
-                        o.optString("douyin_sec_uid")))
+                        o.optString("douyin_sec_uid"),
+                        o.optString("douyin_uid")))
                 }
             }
         } catch (e: Exception) { /* ignore */ }
@@ -4191,6 +4204,7 @@ class MainActivity : ComponentActivity() {
                 put("author_url", video.authorUrl)
                 put("share_url", video.shareUrl)
                 put("sec_uid", video.secUid)
+                put("uid", video.authorUid)
             })
             for (i in 0 until arr.length()) {
                 if (kept.length() >= 20) break
@@ -4395,7 +4409,8 @@ class MainActivity : ComponentActivity() {
         // video page / original share link only as fallback.
         douyinUrl = video.authorUrl.ifEmpty { video.pageUrl }
             .ifEmpty { video.shareUrl },
-        douyinSecUid = video.secUid)
+        douyinSecUid = video.secUid,
+        douyinUid = video.authorUid)
 
     /**
      * Rough emotion guess for a clone reference WAV (24kHz mono):
@@ -4582,7 +4597,7 @@ class MainActivity : ComponentActivity() {
     private fun showVoiceSheet(
         defaultName: String, wav: File, heardText: String, statusView: TextView,
         avatarFile: File? = null, douyinUrl: String = "",
-        douyinSecUid: String = "",
+        douyinSecUid: String = "", douyinUid: String = "",
     ) {
         var chosenEmotion = analyzeEmotion(wav, heardText)
         val green = accentColor()
@@ -4714,6 +4729,9 @@ class MainActivity : ComponentActivity() {
                     if (douyinUrl.isNotEmpty()) put("douyin_url", douyinUrl)
                     if (douyinSecUid.isNotEmpty()) {
                         put("douyin_sec_uid", douyinSecUid)
+                    }
+                    if (douyinUid.isNotEmpty()) {
+                        put("douyin_uid", douyinUid)
                     }
                     if (avatarFile != null) put("avatar", avatarFile.absolutePath)
                 })
@@ -5029,6 +5047,10 @@ class MainActivity : ComponentActivity() {
                                 put("douyin_sec_uid",
                                     o.optString("douyin_sec_uid"))
                             }
+                            if (o.optString("douyin_uid").isNotEmpty()) {
+                                put("douyin_uid",
+                                    o.optString("douyin_uid"))
+                            }
                             if (avatarEntry.isNotEmpty()) put("avatar", avatarEntry)
                         })
                         voiceFiles.add(entry to f)
@@ -5230,6 +5252,10 @@ class MainActivity : ComponentActivity() {
                         if (o.optString("douyin_sec_uid").isNotEmpty()) {
                             put("douyin_sec_uid",
                                 o.optString("douyin_sec_uid"))
+                        }
+                        if (o.optString("douyin_uid").isNotEmpty()) {
+                            put("douyin_uid",
+                                o.optString("douyin_uid"))
                         }
                         if (avatarDest != null) put("avatar", avatarDest.absolutePath)
                     })
@@ -5643,6 +5669,7 @@ class MainActivity : ComponentActivity() {
             val avatarPath: String = "", val emotion: String = "",
             val douyinUrl: String = "",
             val douyinSecUid: String = "",
+            val douyinUid: String = "",
         )
 
     }
