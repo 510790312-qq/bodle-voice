@@ -20,7 +20,11 @@ jobs:
           java-version: '17'
       - name: Fetch model and AAR
         run: bash scripts/fetch-assets.sh
-      - name: Ensure model-v1 release
+      - name: Ensure ja-model-v1 release
+        env:
+            GH_TOKEN: ${{ github.token }}
+          run: bash scripts/ci-ja-model.sh
+        - name: Ensure model-v1 release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
