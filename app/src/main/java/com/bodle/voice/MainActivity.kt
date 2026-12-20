@@ -1582,10 +1582,12 @@ class MainActivity : ComponentActivity() {
                 val asset = assets.optJSONObject(i) ?: continue
                 val name = asset.optString("name")
                 if (!name.endsWith(".apk", ignoreCase = true)) continue
-                // Dual package: lite updates to the -lite APK, full to
-                // the plain one; never cross over.
+                // Three packages: mini -> -mini APK, lite -> -lite,
+                // full -> plain; never cross over.
+                val isMiniAsset = name.contains("-mini", ignoreCase = true)
                 val isLiteAsset = name.contains("-lite", ignoreCase = true)
-                if (isLiteAsset != BuildConfig.LITE) continue
+                if (isMiniAsset != BuildConfig.MINI) continue
+                if (isLiteAsset != (BuildConfig.LITE && !BuildConfig.MINI)) continue
                 if (best == null || name.startsWith("BodleVoice", ignoreCase = true)) best = asset
             }
             val asset = best ?: return null
@@ -1625,9 +1627,11 @@ class MainActivity : ComponentActivity() {
             val tag = location.substringAfterLast("/tag/").trim()
             val version = tag.removePrefix("v").removePrefix("V")
             if (version.isEmpty() || version == location) return null
-            val apkName = if (BuildConfig.LITE) {
-                "BodleVoice-v$version-lite.apk"
-            } else "BodleVoice-v$version.apk"
+            val apkName = when {
+                BuildConfig.MINI -> "BodleVoice-v$version-mini.apk"
+                BuildConfig.LITE -> "BodleVoice-v$version-lite.apk"
+                else -> "BodleVoice-v$version.apk"
+            }
             return UpdateInfo(
                 version = version,
                 title = "X配音 v$version",
@@ -2260,6 +2264,35 @@ class MainActivity : ComponentActivity() {
      * verified per file. Full package has it in assets: no-op.
      * Runs on the generation thread; progress goes to the status.
      */
+    /**
+     * Mini package: download + load the native engine libraries
+     * once (~28MB) before any sherpa-onnx class is touched.
+     * No-op for full/lite (libraries bundled in the APK).
+     * Reuses the model-download cancel flag/button.
+     */
+    private fun ensureEngineLibs() {
+        if (!BuildConfig.MINI) return
+        val mirror = prefs().getString("update_mirror", "")?.trim() ?: ""
+        downloadingModel = true
+        try {
+            EngineLibs.ensure(this, mirror,
+                download = { url, dest, size, onProgress ->
+                    downloadFileMultiThread(
+                        url, dest, size,
+                        isCancelled = { cancelModelDownload },
+                        onProgress = onProgress)
+                },
+                onStatus = { setStatus(it) })
+        } catch (e: Exception) {
+            if (cancelModelDownload) {
+                throw IllegalStateException("已取消语音引擎下载")
+            }
+            throw e
+        } finally {
+            downloadingModel = false
+        }
+    }
+
     private fun ensureModelDownloaded() {
         if (bundledModel()) return
         if (downloadedModelReady()) {
@@ -3203,6 +3236,7 @@ class MainActivity : ComponentActivity() {
         executor.execute {
             val started = System.currentTimeMillis()
             try {
+                ensureEngineLibs()
                 ensureModelDownloaded()
                 val engine = ensureEngine()
                 val ref = readReferenceWav(voice.assetPath)

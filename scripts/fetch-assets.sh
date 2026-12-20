@@ -22,6 +22,10 @@ cp /tmp/bodle-voice-dl/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia/tokens.txt
    "$MODEL_DIR/"
 cp /tmp/bodle-voice-dl/vocoder.onnx "$FULL_MODEL_DIR/"
 cp /tmp/bodle-voice-dl/sherpa-onnx-2.0.4.aar app/libs/
+# Mini package: patched AAR with loadLibrary() calls neutralized;
+# the app downloads the .so files once and loads them by path.
+python3 scripts/patch-sherpa-aar.py app/libs/sherpa-onnx-2.0.4.aar \
+  app/libs/sherpa-onnx-2.0.4-noload.aar
 cp /tmp/bodle-voice-dl/jump3r-1.0.5.jar app/libs/
 # Built-in voices removed in v1.3.11: no reference WAVs to decode.
 

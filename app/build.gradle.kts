@@ -12,8 +12,8 @@ android {
         applicationId = "com.bodle.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 37
-        versionName = "1.3.13"
+        versionCode = 38
+        versionName = "1.3.14"
 
         // sherpa-onnx AAR ships several ABIs; phones are arm64-v8a.
         ndk {
@@ -42,10 +42,22 @@ android {
         create("full") {
             dimension = "package"
             buildConfigField("Boolean", "LITE", "false")
+            buildConfigField("Boolean", "MINI", "false")
         }
         create("lite") {
             dimension = "package"
             buildConfigField("Boolean", "LITE", "true")
+            buildConfigField("Boolean", "MINI", "false")
+        }
+        // Mini (v1.3.14): like lite, plus no native libraries in the
+        // APK (sherpa-onnx .so ~28MB downloaded once on first use),
+        // so update packages stay a few MB. Links the patched AAR
+        // whose classes do not loadLibrary() by name; EngineLibs
+        // loads the downloaded .so files by absolute path instead.
+        create("mini") {
+            dimension = "package"
+            buildConfigField("Boolean", "LITE", "true")
+            buildConfigField("Boolean", "MINI", "true")
         }
     }
 
@@ -93,8 +105,26 @@ android {
     }
 }
 
+// Mini must not bundle the sherpa-onnx native libraries; they are
+// downloaded once on first use (see EngineLibs). The small
+// libandroidx.graphics.path.so stays.
+androidComponents {
+    onVariants(selector().withFlavor("package" to "mini")) { variant ->
+        variant.packaging.jniLibs.excludes.addAll(
+            listOf(
+                "lib/**/libonnxruntime.so",
+                "lib/**/libsherpa-onnx-jni.so",
+                "lib/**/libsherpa-onnx-c-api.so",
+                "lib/**/libsherpa-onnx-cxx-api.so",
+            )
+        )
+    }
+}
+
 dependencies {
-    implementation(files("libs/sherpa-onnx-2.0.4.aar"))
+    add("fullImplementation", files("libs/sherpa-onnx-2.0.4.aar"))
+    add("liteImplementation", files("libs/sherpa-onnx-2.0.4.aar"))
+    add("miniImplementation", files("libs/sherpa-onnx-2.0.4-noload.aar"))
     implementation(files("libs/jump3r-1.0.5.jar"))
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.2.21")
     implementation("androidx.activity:activity:1.10.1")

@@ -75,6 +75,19 @@ object Asr {
     @Synchronized
     private fun get(context: Context, onProgress: (Int) -> Unit): OfflineRecognizer {
         recognizer?.let { return it }
+        // Mini package: native engine libraries are downloaded once
+        // and loaded by path before any sherpa class is touched.
+        if (BuildConfig.MINI) {
+            val mirror = context.getSharedPreferences("bodle_voice", Context.MODE_PRIVATE)
+                .getString("update_mirror", "")?.trim() ?: ""
+            EngineLibs.ensure(context, mirror,
+                download = { url, dest, size, onDl ->
+                    download(listOf(url), dest, size) { pct ->
+                        onDl(size * pct / 100, size, 0.0)
+                    }
+                },
+                onStatus = { onProgress(0) })
+        }
         val dir = File(context.filesDir, "asr").apply { mkdirs() }
         val model = File(dir, "model.int8.onnx")
         val tokens = File(dir, "tokens.txt")
