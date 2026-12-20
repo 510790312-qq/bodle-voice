@@ -46,6 +46,9 @@ import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsZipVoiceModelConfig
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -108,7 +111,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var status: TextView
     private lateinit var progress: ProgressBar
     private lateinit var playBtn: Button
-    private lateinit var shareBtn: Button
+    private lateinit var shareIconBtn: Button
     private lateinit var checkUpdateBtn: TextView
     private val navState = mutableIntStateOf(0)
     // Dock appearance as Compose state so the transparency slider and the
@@ -125,6 +128,9 @@ class MainActivity : ComponentActivity() {
         "平静", "开心", "兴奋", "笑声", "害羞", "诱惑", "难过", "悲伤",
         "生气", "愤怒", "偷摸", "低语", "叹息", "休息", "重点")
     private var speed = 1.0f
+    // 音效混响：0 录音室（干声）/ 1 浴室 / 2 电影院 / 3 广场 / 4 酒吧（随机）
+    private var effectPreset = 0
+    private val effectNames = listOf("录音室", "浴室", "电影院", "广场", "酒吧")
     private var restoredSpeed: Float? = null
     private var darkMode = true
     private var liquidGlass = true
@@ -137,9 +143,10 @@ class MainActivity : ComponentActivity() {
     private var voiceSearchEmpty: TextView? = null
     private var backToTopBtn: Button? = null
     private var generateFab: Button? = null
-    // Floating generate button state: false = 🎙 generate, true = ⬇ save
-    // the just-generated MP3. Any script/voice/speed change resets it.
-    private var fabDownloadReady = false
+    // Floating button state: false = 🎙 generate, true = ▶ play the
+    // just-generated MP3 (long-press downloads it). Any script/voice/
+    // speed change resets it back to 🎙.
+    private var fabPlayReady = false
     // Last auto-filled script (voice reference text / default). If the
     // script still equals this, switching voice refills it; user edits
     // are never overwritten.
@@ -187,6 +194,7 @@ class MainActivity : ComponentActivity() {
         selectedVoiceIndex = p.getInt("selected_voice", 0)
             .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
         qualitySteps = if (p.getInt("quality_steps", 8) == 4) 4 else 8
+        effectPreset = p.getInt("effect_preset", 0).coerceIn(0, 4)
         if (savedInstanceState != null) {
             restoredInput = savedInstanceState.getString("input")
             restoredStatus = savedInstanceState.getString("status")
@@ -386,13 +394,13 @@ class MainActivity : ComponentActivity() {
             try {
                 // Sample down first: a large avatar (or one from a
                 // restored backup) must not be decoded full-size on
-                // the UI thread for a 52dp circle.
+                // the UI thread for a 40dp circle.
                 val bounds = android.graphics.BitmapFactory.Options()
                     .apply { inJustDecodeBounds = true }
                 android.graphics.BitmapFactory.decodeFile(voice.avatarPath, bounds)
                 var sample = 1
-                while (bounds.outWidth / (sample * 2) >= 128 &&
-                    bounds.outHeight / (sample * 2) >= 128) sample *= 2
+                while (bounds.outWidth / (sample * 2) >= 96 &&
+                    bounds.outHeight / (sample * 2) >= 96) sample *= 2
                 android.graphics.BitmapFactory.decodeFile(
                     voice.avatarPath,
                     android.graphics.BitmapFactory.Options()
@@ -400,7 +408,7 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) { null }
         } else null
         if (bmp != null) {
-            val size = dp(52)
+            val size = dp(40)
             val cropped = android.graphics.Bitmap.createBitmap(
                 size, size, android.graphics.Bitmap.Config.ARGB_8888)
             val canvas = android.graphics.Canvas(cropped)
@@ -423,7 +431,7 @@ class MainActivity : ComponentActivity() {
                 contentDescription = "${voice.name}头像"
             }
         }
-        return label(voice.name.take(1), 20f, bold = true, color = Color.WHITE).apply {
+        return label(voice.name.take(1), 16f, bold = true, color = Color.WHITE).apply {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL; setColor(accentColor())
@@ -600,7 +608,7 @@ class MainActivity : ComponentActivity() {
         prefs().edit().putInt("selected_voice", index).apply()
         refreshHomeVoiceRows()
         voiceCards.forEachIndexed { i, cardView ->
-            cardView.background = rounded(cardColor(), 24,
+            cardView.background = rounded(cardColor(), 20,
                 if (i == index) accentColor() else strokeColor())
             (cardView.getChildAt(2) as? TextView)?.apply {
                 text = if (i == index) "✓" else ""
@@ -780,16 +788,42 @@ class MainActivity : ComponentActivity() {
                 toast("已保存「$name」语速 ${formatSpeed(speed)}，下次选它自动用这个语速")
             }
         }, LinearLayout.LayoutParams(-2, dp(46)))
+        // Share as an icon button right after 保存语速.
+        shareIconBtn = Button(this).apply {
+            text = "⤴"
+            textSize = 20f
+            setTextColor(accentColor())
+            background = rounded(innerColor(), 22, strokeColor())
+            stateListAnimator = null
+            contentDescription = "分享配音"
+            isEnabled = restoredLastFile != null
+            alpha = if (isEnabled) 1f else 0.45f
+            setPadding(0, 0, 0, 0)
+            setOnClickListener { onSave(shareAfter = true) }
+        }
+        saveSpeedRow.addView(shareIconBtn, LinearLayout.LayoutParams(dp(46), dp(46)).apply {
+            leftMargin = dp(10)
+        })
         savedSpeedLabel = label("", 13f, color = subColor()).apply {
             setPadding(dp(14), 0, 0, 0)
         }
         saveSpeedRow.addView(savedSpeedLabel, LinearLayout.LayoutParams(0, -2, 1f))
         optionCard.addView(saveSpeedRow)
+        optionCard.addView(label("音效", 16f, bold = true).apply {
+            setPadding(0, dp(16), 0, 0)
+        })
+        optionCard.addView(segmented(effectNames, effectPreset) { index ->
+            effectPreset = index
+            prefs().edit().putInt("effect_preset", index).apply()
+            resetFabToGenerate()
+            if (index == 4) toast("酒吧音效每次生成都不一样")
+        })
         applySavedSpeedForCurrentVoice(initial = true)
         home.addView(optionCard)
 
         // Generation entry is the floating 🎙 button (bottom-left,
-        // above the Dock); it turns into ⬇ save after a generation.
+        // above the Dock); it turns into ▶ play after a generation
+        // (long-press downloads). Share icon sits after 保存语速.
 
         val resultCard = card()
         progress = ProgressBar(this).apply {
@@ -816,9 +850,7 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { onClick() }
         }
         playBtn = actionButton("▶ 播放") { onPlay() }
-        shareBtn = actionButton("分享") { onSave(shareAfter = true) }
-        actionRow.addView(playBtn, LinearLayout.LayoutParams(0, dp(52), 1f).apply { rightMargin = dp(8) })
-        actionRow.addView(shareBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
+        actionRow.addView(playBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
         resultCard.addView(actionRow)
         resultCard.addView(label(
             "长文案会自动按句拆分生成再拼接。保存的音频是 MP3 格式，在「下载/X配音」文件夹。",
@@ -829,17 +861,17 @@ class MainActivity : ComponentActivity() {
         val (voicesScrollView, voicesPage) = page()
         voicesScroll = voicesScrollView
         voicesPage.addView(label("音色", 30f, bold = true))
-        voicesPage.addView(label("选择生成配音时使用的声音", 14f, color = subColor()).apply {
+        voicesPage.addView(label("选择生成配音时使用的声音", 13f, color = subColor()).apply {
             setPadding(0, dp(5), 0, dp(14))
         })
         val voiceSearch = EditText(this).apply {
             hint = "搜索音色…"
             isSingleLine = true
-            textSize = 16f
+            textSize = 15f
             setTextColor(textColor())
             setHintTextColor(subColor())
-            background = rounded(innerColor(), 18, strokeColor())
-            setPadding(dp(16), dp(13), dp(16), dp(13))
+            background = rounded(innerColor(), 16, strokeColor())
+            setPadding(dp(14), dp(10), dp(14), dp(10))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -857,23 +889,23 @@ class MainActivity : ComponentActivity() {
         val addRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         addRow.addView(Button(this).apply {
             text = "🎙 录音克隆"
-            textSize = 16f
+            textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(onAccentColor())
             background = rounded(accentColor(), 24)
             stateListAnimator = null
             setOnClickListener { showRecordSheet(voiceStatusLabel) }
-        }, LinearLayout.LayoutParams(0, dp(56), 1f).apply { rightMargin = dp(12) })
+        }, LinearLayout.LayoutParams(0, dp(48), 1f).apply { rightMargin = dp(10) })
         addRow.addView(Button(this).apply {
             text = "⬆ 上传文件克隆"
-            textSize = 16f
+            textSize = 15f
             setTextColor(accentColor())
             background = rounded(
                 Color.argb(28, Color.red(accentColor()), Color.green(accentColor()),
                     Color.blue(accentColor())), 24, accentColor())
             stateListAnimator = null
             setOnClickListener { pickAudioFile() }
-        }, LinearLayout.LayoutParams(0, dp(56), 1f))
+        }, LinearLayout.LayoutParams(0, dp(48), 1f))
         voicesPage.addView(addRow)
         voicesPage.addView(voiceStatusLabel)
         val cardsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -892,31 +924,34 @@ class MainActivity : ComponentActivity() {
             val voiceCard = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = rounded(cardColor(), 24, if (index == selectedVoiceIndex) accentColor() else strokeColor())
-                setPadding(dp(18), dp(18), dp(18), dp(18))
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+                background = rounded(cardColor(), 20, if (index == selectedVoiceIndex) accentColor() else strokeColor())
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
                 elevation = dp(2).toFloat()
                 setOnClickListener { selectVoice(index); toast("已切换音色：${voice.name}") }
+                // Long-press a Douyin-extracted voice: open its Douyin.
+                isLongClickable = true
+                setOnLongClickListener { openVoiceDouyin(voice); true }
             }
-            voiceCard.addView(voiceAvatarView(voice), LinearLayout.LayoutParams(dp(52), dp(52)))
+            voiceCard.addView(voiceAvatarView(voice), LinearLayout.LayoutParams(dp(40), dp(40)))
             val column = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(15), 0, 0, 0)
+                setPadding(dp(10), 0, 0, 0)
             }
             val nameRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            nameRow.addView(label(voice.name, 19f, bold = true))
+            nameRow.addView(label(voice.name, 16f, bold = true))
             // Clone emotion tag by the name (auto-analysed, tap to fix).
             nameRow.addView(label(
-                voice.emotion.ifEmpty { "平静" }, 12f,
+                voice.emotion.ifEmpty { "平静" }, 11f,
                 color = accentColor()).apply {
                 background = rounded(
                     Color.argb(30, Color.red(accentColor()),
                         Color.green(accentColor()), Color.blue(accentColor())),
                     10, accentColor())
-                setPadding(dp(10), dp(4), dp(10), dp(4))
+                setPadding(dp(8), dp(3), dp(8), dp(3))
                 isClickable = true
                 contentDescription = "修改音色情绪"
                 setOnClickListener {
@@ -942,15 +977,15 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }, LinearLayout.LayoutParams(-2, -2).apply {
-                leftMargin = dp(10)
+                leftMargin = dp(8)
             })
             column.addView(nameRow)
             voiceCard.addView(column, LinearLayout.LayoutParams(0, -2, 1f))
-            voiceCard.addView(label(if (index == selectedVoiceIndex) "✓" else "", 24f, bold = true, color = accentColor()))
+            voiceCard.addView(label(if (index == selectedVoiceIndex) "✓" else "", 18f, bold = true, color = accentColor()))
             val isFav = voice.name in favoriteNames()
-            voiceCard.addView(label(if (isFav) "★" else "☆", 22f,
+            voiceCard.addView(label(if (isFav) "★" else "☆", 18f,
                 color = if (isFav) Color.parseColor("#FFC24B") else subColor()).apply {
-                setPadding(dp(12), dp(8), dp(2), dp(8))
+                setPadding(dp(8), dp(6), dp(2), dp(6))
                 setOnClickListener { toggleFavorite(voice) }
             })
             val isPinned = voice.name in pinnedNames()
@@ -959,14 +994,14 @@ class MainActivity : ComponentActivity() {
                 accent = accentColor()
                 outline = subColor()
                 setOnClickListener { togglePinned(voice.name, this) }
-            }, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
-                leftMargin = dp(6); rightMargin = dp(0)
+            }, LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+                leftMargin = dp(4); rightMargin = dp(0)
             })
             if (voice.assetPath.startsWith("/")) {
-                voiceCard.addView(label("✕", 19f, bold = true,
+                voiceCard.addView(label("✕", 16f, bold = true,
                     color = Color.parseColor("#FF6B6B")).apply {
                     gravity = Gravity.CENTER
-                    setPadding(dp(12), dp(8), dp(4), dp(8))
+                    setPadding(dp(8), dp(6), dp(2), dp(6))
                     contentDescription = "删除音色"
                     setOnClickListener { deleteCustomVoice(voice) }
                 })
@@ -1297,8 +1332,8 @@ class MainActivity : ComponentActivity() {
             bottomMargin = dp(96)
         })
 
-        // 配音页左下角悬浮生成按钮（Dock 上方）：🎙 生成，生成成功后
-        // 变 ⬇ 保存 MP3；文案/音色/语速变化后恢复 🎙。
+        // 配音页左下角悬浮按钮（Dock 上方）：🎙 生成，生成成功后
+        // 变 ▶ 播放（长按下载 MP3）；文案/音色/语速变化后恢复 🎙。
         generateFab = Button(this).apply {
             setText("🎙")
             textSize = 26f
@@ -1311,8 +1346,12 @@ class MainActivity : ComponentActivity() {
             elevation = dp(8).toFloat()
             contentDescription = "生成配音"
             setOnClickListener {
-                if (fabDownloadReady) onSave(shareAfter = false)
-                else onGenerate()
+                if (fabPlayReady) onPlay() else onGenerate()
+            }
+            isLongClickable = true
+            setOnLongClickListener {
+                if (fabPlayReady) { onSave(shareAfter = false); true }
+                else false
             }
         }
         root.addView(generateFab, FrameLayout.LayoutParams(dp(64), dp(64)).apply {
@@ -1736,15 +1775,18 @@ class MainActivity : ComponentActivity() {
 
         updateExecutor.execute {
             try {
-                val apk = downloadUpdateApk(update) { downloaded, total ->
+                val apk = downloadUpdateApk(update) { downloaded, total, speedBps ->
                     runOnUiThread {
+                        val speedText = "%.1f MB/s".format(speedBps / 1024.0 / 1024.0)
                         if (total > 0) {
                             val percent = (downloaded * 100 / total).toInt().coerceIn(0, 100)
                             activeSheet.progressBar.progress = percent
-                            activeSheet.progressText.text = "正在下载 $percent%"
+                            activeSheet.progressText.text =
+                                "正在下载 $percent% · $speedText"
                         } else {
                             activeSheet.progressText.text =
-                                "正在下载 %.1f MB".format(downloaded / 1024.0 / 1024.0)
+                                "正在下载 %.1f MB · $speedText".format(
+                                    downloaded / 1024.0 / 1024.0)
                         }
                     }
                 }
@@ -1833,7 +1875,7 @@ class MainActivity : ComponentActivity() {
                 toast(if (v.isEmpty()) "已改为直连 GitHub" else "镜像已保存：$v")
                 recreate()
             }
-        }, LinearLayout.LayoutParams(0, dp(56), 1f).apply { rightMargin = dp(12) })
+        }, LinearLayout.LayoutParams(0, dp(48), 1f).apply { rightMargin = dp(10) })
         buttons.addView(Button(this).apply {
             text = "取消"
             textSize = 16f
@@ -1863,7 +1905,7 @@ class MainActivity : ComponentActivity() {
 
     private fun downloadUpdateApk(
         update: UpdateInfo,
-        onProgress: (downloaded: Long, total: Long) -> Unit,
+        onProgress: (downloaded: Long, total: Long, speedBps: Double) -> Unit,
     ): File {
         val dir = File(getExternalFilesDir(null), "updates").apply { mkdirs() }
         val safeName = update.apkName.substringAfterLast('/').ifBlank { "BodleVoice-update.apk" }
@@ -1873,36 +1915,11 @@ class MainActivity : ComponentActivity() {
 
         val mirror = prefs().getString("update_mirror", "") ?: ""
         val effectiveUrl = if (mirror.isBlank()) update.downloadUrl else mirror + update.downloadUrl
-        val conn = (URL(effectiveUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 20000
-            readTimeout = 60000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "BodleVoice/${currentVersionName()}")
-        }
         try {
-            if (conn.responseCode !in 200..299) {
-                throw IllegalStateException("下载服务器返回 ${conn.responseCode}")
-            }
-            val total = when {
-                conn.contentLengthLong > 0 -> conn.contentLengthLong
-                update.sizeBytes > 0 -> update.sizeBytes
-                else -> -1L
-            }
-            var downloaded = 0L
-            conn.inputStream.use { input ->
-                FileOutputStream(part).use { output ->
-                    val buffer = ByteArray(128 * 1024)
-                    while (true) {
-                        if (cancelUpdateDownload) throw IllegalStateException("已取消")
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        downloaded += read
-                        onProgress(downloaded, total)
-                    }
-                    output.flush()
-                }
-            }
+            val downloaded = downloadFileMultiThread(
+                effectiveUrl, part, update.sizeBytes,
+                isCancelled = { cancelUpdateDownload },
+                onProgress = onProgress)
             if (update.sizeBytes > 0 && downloaded != update.sizeBytes) {
                 throw IllegalStateException("安装包大小不一致，请重试")
             }
@@ -1921,9 +1938,165 @@ class MainActivity : ComponentActivity() {
         } catch (e: Exception) {
             part.delete()
             throw e
-        } finally {
-            conn.disconnect()
         }
+    }
+
+    /**
+     * Multi-thread ranged download (4–8 threads) with single-thread
+     * fallback: probes with `Range: bytes=0-0`; if the server (or
+     * mirror) does not answer 206 with a total, or any chunk fails,
+     * the whole file is fetched single-threaded instead. Progress
+     * reports (done, total, bytes/sec EMA). Returns bytes written.
+     */
+    private fun downloadFileMultiThread(
+        url: String, dest: File, expectedSize: Long,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (done: Long, total: Long, speedBps: Double) -> Unit,
+    ): Long {
+        fun open(range: String? = null): HttpURLConnection =
+            (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 20000
+                readTimeout = 60000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "BodleVoice/${currentVersionName()}")
+                if (range != null) setRequestProperty("Range", range)
+            }
+        // Speed meter shared by both paths.
+        val startMs = System.currentTimeMillis()
+        var lastMs = startMs
+        var lastDone = 0L
+        var emaSpeed = 0.0
+        val progressLock = Any()
+        fun report(done: Long, total: Long) {
+            synchronized(progressLock) {
+                val now = System.currentTimeMillis()
+                val dt = now - lastMs
+                if (dt >= 300 || done >= total) {
+                    if (dt > 0) {
+                        val inst = (done - lastDone) * 1000.0 / dt
+                        emaSpeed = if (emaSpeed == 0.0) inst
+                            else emaSpeed * 0.6 + inst * 0.4
+                    }
+                    lastMs = now; lastDone = done
+                    onProgress(done, total, emaSpeed)
+                }
+            }
+        }
+        fun singleThread(): Long {
+            val conn = open()
+            try {
+                if (conn.responseCode !in 200..299) {
+                    throw IllegalStateException("下载服务器返回 ${conn.responseCode}")
+                }
+                val total = when {
+                    conn.contentLengthLong > 0 -> conn.contentLengthLong
+                    expectedSize > 0 -> expectedSize
+                    else -> -1L
+                }
+                var downloaded = 0L
+                conn.inputStream.use { input ->
+                    FileOutputStream(dest).use { output ->
+                        val buffer = ByteArray(128 * 1024)
+                        while (true) {
+                            if (isCancelled()) throw IllegalStateException("已取消")
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            report(downloaded, total)
+                        }
+                        output.flush()
+                    }
+                }
+                report(downloaded, if (total > 0) total else downloaded)
+                return downloaded
+            } finally {
+                conn.disconnect()
+            }
+        }
+        // Probe range support + total size.
+        var total = expectedSize
+        var rangeOk = false
+        try {
+            val probe = open("bytes=0-0")
+            try {
+                if (probe.responseCode == 206) {
+                    val cr = probe.getHeaderField("Content-Range") ?: ""
+                    val t = cr.substringAfterLast('/').toLongOrNull()
+                    if (t != null && t > 0) { total = t; rangeOk = true }
+                }
+                // Drain the 1-byte body so the connection closes clean.
+                try { probe.inputStream.use { it.readBytes() } } catch (e: Exception) {}
+            } finally {
+                probe.disconnect()
+            }
+        } catch (e: Exception) {
+            rangeOk = false
+        }
+        // Small files / no range support: single thread is fine.
+        if (!rangeOk || total < 4L * 1024 * 1024) return singleThread()
+        val threads = (total / (8L * 1024 * 1024)).toInt().coerceIn(4, 8)
+        val chunk = (total + threads - 1) / threads
+        val done = AtomicLong(0)
+        val failure = AtomicReference<Exception?>(null)
+        RandomAccessFile(dest, "rw").use { it.setLength(total) }
+        val workers = (0 until threads).map { i ->
+            Thread {
+                val start = i * chunk
+                val end = minOf(start + chunk, total) - 1
+                if (start > end) return@Thread
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = open("bytes=$start-$end")
+                    if (conn.responseCode != 206) {
+                        throw IllegalStateException(
+                            "分片下载返回 ${conn.responseCode}")
+                    }
+                    RandomAccessFile(dest, "rw").use { raf ->
+                        raf.seek(start)
+                        conn.inputStream.use { input ->
+                            val buffer = ByteArray(128 * 1024)
+                            var written = 0L
+                            val want = end - start + 1
+                            while (written < want) {
+                                if (isCancelled()) {
+                                    throw IllegalStateException("已取消")
+                                }
+                                val read = input.read(
+                                    buffer, 0,
+                                    minOf(buffer.size.toLong(),
+                                        want - written).toInt())
+                                if (read < 0) break
+                                raf.write(buffer, 0, read)
+                                written += read
+                                report(done.addAndGet(read.toLong()), total)
+                            }
+                            if (written != want) {
+                                throw IllegalStateException("分片下载不完整")
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    failure.compareAndSet(null, e)
+                } finally {
+                    conn?.disconnect()
+                }
+            }.apply { start() }
+        }
+        workers.forEach { it.join() }
+        val fail = failure.get()
+        if (fail != null) {
+            if (isCancelled()) throw fail
+            // Mirror/server chunking unreliable: whole file, one thread.
+            if (dest.exists()) dest.delete()
+            synchronized(progressLock) {
+                lastMs = System.currentTimeMillis(); lastDone = 0L
+                emaSpeed = 0.0
+            }
+            return singleThread()
+        }
+        report(total, total)
+        return total
     }
 
     private fun sha256(file: File): String {
@@ -1999,50 +2172,30 @@ class MainActivity : ComponentActivity() {
             val url = MODEL_BASE_URL + name
             val effective = if (mirror.isBlank()) url else mirror + url
             val part = File(dir, "$name.part")
-            val conn = (URL(effective).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 20000
-                readTimeout = 60000
-                setRequestProperty("User-Agent", "BodleVoice/${currentVersionName()}")
-            }
+            if (part.exists()) part.delete()
+            val baseDone = done
             try {
-                if (conn.responseCode != HttpURLConnection.HTTP_OK) {
-                    throw IllegalStateException(
-                        "模型下载失败：服务器返回 ${conn.responseCode}，检查网络后重试")
+                downloadFileMultiThread(effective, part, size) { d, _, speedBps ->
+                    val pct = ((baseDone + d) * 100 / total).toInt()
+                        .coerceIn(0, 100)
+                    setStatus("正在下载模型 $pct% · " +
+                        "%.1f MB/s（约 ${total / 1024 / 1024}MB，只下一次）…"
+                            .format(speedBps / 1024.0 / 1024.0))
                 }
-                val digest = java.security.MessageDigest.getInstance("SHA-256")
-                conn.inputStream.use { input ->
-                    part.outputStream().use { out ->
-                        val buf = ByteArray(64 * 1024)
-                        var lastPct = -1
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            out.write(buf, 0, n)
-                            digest.update(buf, 0, n)
-                            done += n
-                            val pct = (done * 100 / total).toInt()
-                            if (pct != lastPct) {
-                                lastPct = pct
-                                setStatus("正在下载模型 $pct%（约 " +
-                                    "${total / 1024 / 1024}MB，只下一次）…")
-                            }
-                        }
-                    }
-                }
-                val actual = digest.digest().joinToString("") {
-                    "%02x".format(it)
-                }
-                if (part.length() != size || actual != sha) {
-                    part.delete()
-                    throw IllegalStateException(
-                        "模型文件校验失败，已删除，请重新生成重试")
-                }
-                if (dest.exists()) dest.delete()
-                if (!part.renameTo(dest)) {
-                    part.copyTo(dest, overwrite = true); part.delete()
-                }
-            } finally {
-                conn.disconnect()
+            } catch (e: Exception) {
+                part.delete()
+                throw IllegalStateException(
+                    "模型下载失败：${e.message}，检查网络后重试")
+            }
+            done = baseDone + size
+            if (part.length() != size || sha256(part) != sha) {
+                part.delete()
+                throw IllegalStateException(
+                    "模型文件校验失败，已删除，请重新生成重试")
+            }
+            if (dest.exists()) dest.delete()
+            if (!part.renameTo(dest)) {
+                part.copyTo(dest, overwrite = true); part.delete()
             }
         }
         setStatus("模型下载好了，正在加载…")
@@ -2442,6 +2595,123 @@ class MainActivity : ComponentActivity() {
      * the voice), peak ceiling 0.92 (only ever turns down, so quiet
      * presets like 偷摸 stay quiet), and 8ms overall fades.
      */
+
+    /**
+     * 音效混响 (Schroeder: 4 damped combs + 2 allpasses, O(n)).
+     * 0 录音室 dry no-op; 1 浴室 small/bright/short; 2 电影院 big/long;
+     * 3 广场 open echo taps; 4 酒吧 random room + soft ambient bed,
+     * reseeded every generation so no two takes sound alike. Returns
+     * a possibly longer array so the reverb tail is not cut off.
+     */
+    private fun applyEffect(
+        x: FloatArray, sampleRate: Int, preset: Int,
+    ): FloatArray {
+        if (preset == 0 || x.isEmpty()) return x
+        val rnd = java.util.Random(
+            System.nanoTime() xor (x.size.toLong() shl 17))
+        var roomScale: Float
+        var feedback: Float
+        var wet: Float
+        var damp: Float        // comb-loop lowpass amount 0..1
+        var predelayMs: Float
+        var tailSec: Float
+        var echoTaps: List<Pair<Float, Float>> = emptyList()
+        var ambientLevel = 0f
+        when (preset) {
+            1 -> { // 浴室
+                roomScale = 0.55f; feedback = 0.62f; wet = 0.28f
+                damp = 0.25f; predelayMs = 8f; tailSec = 0.6f
+            }
+            2 -> { // 电影院
+                roomScale = 1.6f; feedback = 0.82f; wet = 0.32f
+                damp = 0.45f; predelayMs = 35f; tailSec = 1.8f
+            }
+            3 -> { // 广场
+                roomScale = 2.2f; feedback = 0.66f; wet = 0.26f
+                damp = 0.50f; predelayMs = 20f; tailSec = 1.4f
+                echoTaps = listOf(180f to 0.16f, 360f to 0.09f)
+            }
+            else -> { // 酒吧: random every generation
+                roomScale = 0.8f + rnd.nextFloat() * 0.8f
+                feedback = 0.60f + rnd.nextFloat() * 0.20f
+                wet = 0.20f + rnd.nextFloat() * 0.15f
+                damp = 0.30f + rnd.nextFloat() * 0.30f
+                predelayMs = 10f + rnd.nextFloat() * 30f
+                tailSec = 1.2f
+                ambientLevel = 0.004f + rnd.nextFloat() * 0.006f
+            }
+        }
+        val tail = (sampleRate * tailSec).toInt()
+        val n = x.size + tail
+        val out = FloatArray(n)
+        val predelay = (sampleRate * predelayMs / 1000f).toInt()
+        // Comb filters (Freeverb base delays at 44.1k, scaled).
+        val combBase = intArrayOf(1116, 1188, 1277, 1356)
+        val combs = combBase.map { base ->
+            val len = maxOf(1, (base * sampleRate / 44100f * roomScale).toInt())
+            Triple(FloatArray(len), intArrayOf(0), floatArrayOf(0f))
+        }
+        val apBase = intArrayOf(556, 441)
+        val allpasses = apBase.map { base ->
+            val len = maxOf(1, (base * sampleRate / 44100f * roomScale).toInt())
+            Pair(FloatArray(len), intArrayOf(0))
+        }
+        val apGain = 0.5f
+        // 酒吧 ambient: leaky brown noise, heavily lowpassed, very low
+        // level with a slow swell — atmosphere, not 电流音.
+        var brown = 0f
+        var ambientLp = 0f
+        val lfoHz = 0.05f + rnd.nextFloat() * 0.10f
+        val lfoPhase = rnd.nextFloat() * 6.283f
+        for (i in 0 until n) {
+            val dry = if (i < x.size) x[i] else 0f
+            val input = if (i - predelay in x.indices) x[i - predelay] else 0f
+            var wetSum = 0f
+            for ((buf, idxBox, lpBox) in combs) {
+                val idx = idxBox[0]
+                val y = buf[idx]
+                lpBox[0] = y * (1f - damp) + lpBox[0] * damp
+                buf[idx] = input + lpBox[0] * feedback
+                idxBox[0] = if (idx + 1 >= buf.size) 0 else idx + 1
+                wetSum += y
+            }
+            var v = wetSum * 0.25f
+            for ((buf, idxBox) in allpasses) {
+                val idx = idxBox[0]
+                val buffered = buf[idx]
+                val y = -v + buffered
+                buf[idx] = v + buffered * apGain
+                idxBox[0] = if (idx + 1 >= buf.size) 0 else idx + 1
+                v = y
+            }
+            var echo = 0f
+            for ((ms, gain) in echoTaps) {
+                val d = (sampleRate * ms / 1000f).toInt()
+                if (i - d in x.indices) echo += x[i - d] * gain
+            }
+            var ambient = 0f
+            if (ambientLevel > 0f) {
+                brown = (brown + (rnd.nextFloat() * 2f - 1f) * 0.02f) * 0.998f
+                ambientLp += 0.03f * (brown - ambientLp)
+                val swell = 0.65f + 0.35f * kotlin.math.sin(
+                    6.283f * lfoHz * i / sampleRate + lfoPhase)
+                ambient = ambientLp * ambientLevel * 8f * swell
+            }
+            out[i] = dry * (1f - wet * 0.5f) + v * wet + echo + ambient
+        }
+        // Peak guard: scale down only, never up.
+        var peak = 0f
+        for (v in out) {
+            val a = kotlin.math.abs(v)
+            if (a > peak) peak = a
+        }
+        if (peak > 0.95f) {
+            val scale = 0.95f / peak
+            for (i in out.indices) out[i] *= scale
+        }
+        return out
+    }
+
     private fun polishAudio(x: FloatArray, sampleRate: Int) {
         if (x.isEmpty()) return
         var prevIn = 0f
@@ -2640,7 +2910,11 @@ class MainActivity : ComponentActivity() {
 
     private fun resetFabToGenerate() {
         if (generating) return
-        fabDownloadReady = false
+        if (fabPlayReady && player?.isPlaying == true) {
+            try { player?.pause() } catch (e: Exception) {}
+            if (::playBtn.isInitialized) playBtn.text = "▶ 播放"
+        }
+        fabPlayReady = false
         generateFab?.apply {
             setText("🎙")
             contentDescription = "生成配音"
@@ -2649,13 +2923,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun setFabDownloadReady() {
-        fabDownloadReady = true
+    private fun setFabPlayReady() {
+        fabPlayReady = true
         generateFab?.apply {
-            setText("⬇")
-            contentDescription = "保存配音 MP3"
+            setText("▶")
+            contentDescription = "播放配音，长按下载"
             isEnabled = true
             setAlpha(1f)
+        }
+        toast("生成好了，点 ▶ 播放，长按下载")
+    }
+
+    /** Keep the floating button + result-card button in sync. */
+    private fun syncPlayIcons(playing: Boolean) {
+        if (::playBtn.isInitialized) {
+            playBtn.text = if (playing) "⏸ 暂停" else "▶ 播放"
+        }
+        if (fabPlayReady) {
+            generateFab?.apply {
+                setText(if (playing) "⏸" else "▶")
+                contentDescription =
+                    if (playing) "暂停播放，长按下载" else "播放配音，长按下载"
+            }
         }
     }
 
@@ -2678,6 +2967,7 @@ class MainActivity : ComponentActivity() {
         }
         val baseSpeed = this.speed
         val steps = qualitySteps
+        val effect = effectPreset
         // Snapshot the voice now too: switching voices while generation is
         // queued/running must not change what this run uses.
         val voice = allVoices().getOrNull(
@@ -2689,7 +2979,7 @@ class MainActivity : ComponentActivity() {
         }
 
         generating = true
-        fabDownloadReady = false
+        fabPlayReady = false
         generateFab?.apply { isEnabled = false; setAlpha(0.6f); setText("◌") }
         progress.visibility = View.VISIBLE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -2753,9 +3043,11 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                val samples = FloatArray(all.size) { all[it] }
-                // DC block + gentle top-end lowpass + peak ceiling +
-                // edge fades: the anti-电流音 final chain.
+                // 音效混响 on the whole take (酒吧 randomises per run),
+                // then DC block + gentle top-end lowpass + peak ceiling
+                // + edge fades: the anti-电流音 final chain.
+                val samples = applyEffect(
+                    FloatArray(all.size) { all[it] }, sampleRate, effect)
                 polishAudio(samples, sampleRate)
                 setStatus("配音生成好了，正在转成 MP3…")
                 val outFile = File(cacheDir, "last.mp3")
@@ -2765,8 +3057,8 @@ class MainActivity : ComponentActivity() {
                 val took = (System.currentTimeMillis() - started) / 1000
                 runOnUiThread {
                     playBtn.isEnabled = true; playBtn.alpha = 1f
-                    shareBtn.isEnabled = true; shareBtn.alpha = 1f
-                    setFabDownloadReady()
+                    shareIconBtn.isEnabled = true; shareIconBtn.alpha = 1f
+                    setFabPlayReady()
                     val usedEmotions = speechJobs.map { it.emotion }.distinct()
                     val emoTag = when {
                         usedEmotions.size > 1 -> "（多情绪）"
@@ -2774,14 +3066,14 @@ class MainActivity : ComponentActivity() {
                             "（${emotionNames[usedEmotions[0]]}）"
                         else -> ""
                     }
-                    setStatus("生成好了$emoTag：%.1f 秒音频，用了 %d 秒。点播放试听，或保存到下载文件夹。".format(seconds, took))
+                    setStatus("生成好了$emoTag（${effectNames[effect]}音效）：%.1f 秒音频，用了 %d 秒。点 ▶ 播放，长按下载。".format(seconds, took))
                 }
             } catch (e: Exception) {
                 setStatus("生成失败：${e.message}\n可以换一段短一点的文字再试。")
             } finally {
                 generating = false
                 runOnUiThread {
-                    if (!fabDownloadReady) resetFabToGenerate()
+                    if (!fabPlayReady) resetFabToGenerate()
                     progress.visibility = View.GONE
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
@@ -2796,17 +3088,27 @@ class MainActivity : ComponentActivity() {
         try {
             if (player?.isPlaying == true) {
                 player?.pause()
-                playBtn.text = "▶ 播放"
+                syncPlayIcons(false)
                 return
+            }
+            // Resume a paused player instead of restarting, when the
+            // loaded file is still the latest generation.
+            val existing = player
+            if (existing != null && fabPlayReady) {
+                try {
+                    existing.start()
+                    syncPlayIcons(true)
+                    return
+                } catch (e: Exception) { /* fall through, recreate */ }
             }
             player?.release()
             player = MediaPlayer().apply {
                 setDataSource(file.absolutePath)
-                setOnCompletionListener { playBtn.text = "▶ 播放" }
+                setOnCompletionListener { syncPlayIcons(false) }
                 prepare()
                 start()
             }
-            playBtn.text = "⏸ 暂停"
+            syncPlayIcons(true)
         } catch (e: Exception) {
             toast("播放失败：${e.message}")
         }
@@ -2896,6 +3198,27 @@ class MainActivity : ComponentActivity() {
     private var voiceStatus: TextView? = null
     private var douyinBusy = false
 
+    /** Long-press on a voice card: jump to its Douyin video/author. */
+    private fun openVoiceDouyin(voice: Voice) {
+        val url = voice.douyinUrl.trim()
+        if (url.isEmpty()) {
+            toast("这个音色没有对应抖音")
+            return
+        }
+        // Prefer the Douyin app, fall back to the browser.
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                setPackage("com.ss.android.ugc.aweme")
+            })
+            return
+        } catch (e: Exception) { /* app missing, try generic */ }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: Exception) {
+            toast("打不开抖音链接：${e.message}")
+        }
+    }
+
     private fun allVoices(): List<Voice> {
         val custom = mutableListOf<Voice>()
         try {
@@ -2906,7 +3229,8 @@ class MainActivity : ComponentActivity() {
                 if (path.isNotEmpty() && File(path).exists()) {
                     custom.add(Voice(
                         o.optString("name"), path, o.optString("text"),
-                        o.optString("avatar"), o.optString("emotion")))
+                        o.optString("avatar"), o.optString("emotion"),
+                        o.optString("douyin_url")))
                 }
             }
         } catch (e: Exception) { /* ignore */ }
@@ -3114,7 +3438,8 @@ class MainActivity : ComponentActivity() {
     private fun showExtractSheet(
         video: DouyinVideo, wav: File, heardText: String, statusView: TextView,
         avatarFile: File? = null,
-    ) = showVoiceSheet(video.author, wav, heardText, statusView, avatarFile)
+    ) = showVoiceSheet(video.author, wav, heardText, statusView, avatarFile,
+        douyinUrl = video.pageUrl.ifEmpty { video.authorUrl })
 
     /**
      * Rough emotion guess for a clone reference WAV (24kHz mono):
@@ -3300,7 +3625,7 @@ class MainActivity : ComponentActivity() {
 
     private fun showVoiceSheet(
         defaultName: String, wav: File, heardText: String, statusView: TextView,
-        avatarFile: File? = null,
+        avatarFile: File? = null, douyinUrl: String = "",
     ) {
         var chosenEmotion = analyzeEmotion(wav, heardText)
         val green = accentColor()
@@ -3383,6 +3708,7 @@ class MainActivity : ComponentActivity() {
                     put("path", wav.absolutePath)
                     put("text", refText)
                     put("emotion", chosenEmotion)
+                    if (douyinUrl.isNotEmpty()) put("douyin_url", douyinUrl)
                     if (avatarFile != null) put("avatar", avatarFile.absolutePath)
                 })
                 // New voice becomes the selected one right away.
@@ -3692,6 +4018,9 @@ class MainActivity : ComponentActivity() {
                             if (o.optString("emotion").isNotEmpty()) {
                                 put("emotion", o.optString("emotion"))
                             }
+                            if (o.optString("douyin_url").isNotEmpty()) {
+                                put("douyin_url", o.optString("douyin_url"))
+                            }
                             if (avatarEntry.isNotEmpty()) put("avatar", avatarEntry)
                         })
                         voiceFiles.add(entry to f)
@@ -3885,6 +4214,9 @@ class MainActivity : ComponentActivity() {
                         put("name", name); put("path", dest.absolutePath); put("text", text)
                         if (o.optString("emotion").isNotEmpty()) {
                             put("emotion", o.optString("emotion"))
+                        }
+                        if (o.optString("douyin_url").isNotEmpty()) {
+                            put("douyin_url", o.optString("douyin_url"))
                         }
                         if (avatarDest != null) put("avatar", avatarDest.absolutePath)
                     })
@@ -4277,6 +4609,7 @@ class MainActivity : ComponentActivity() {
         private data class Voice(
             val name: String, val assetPath: String, val referenceText: String,
             val avatarPath: String = "", val emotion: String = "",
+            val douyinUrl: String = "",
         )
 
     }

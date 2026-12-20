@@ -21,6 +21,8 @@ data class DouyinVideo(
     val coverUrl: String?,
     val descClean: String = "",
     val avatarUrl: String? = null,
+    val pageUrl: String = "",   // canonical video page
+    val authorUrl: String = "", // author homepage when known
 )
 
 object Douyin {
@@ -137,6 +139,10 @@ object Douyin {
                     avatarUrl = Regex(""""avatar_(?:medium|thumb|large)"\s*:\s*\{[^}]*"url_list"\s*:\s*\[\s*"([^"]+)"""")
                         .find(html)?.groupValues?.get(1)?.let { unescape(it) },
                     descClean = desc.replace(Regex("""#[^#\s]+"""), "").trim(),
+                    pageUrl = "https://www.douyin.com/video/$id",
+                    authorUrl = Regex(""""sec_uid"\s*:\s*"([^"]+)"""")
+                        .find(html)?.groupValues?.get(1)
+                        ?.let { "https://www.douyin.com/user/$it" } ?: "",
                 )
             }
             throw IllegalStateException("解析失败，抖音返回了验证页，关掉 VPN 或换个网络再试")
@@ -161,6 +167,7 @@ object Douyin {
         val playUrl = rawUrl.replace("playwm", "play")
         val cover = videoObj.optJSONObject("cover")?.optJSONArray("url_list")?.optString(0)
         val authorObj = video.optJSONObject("author")
+        val secUid = authorObj?.optString("sec_uid").orEmpty()
         val avatar = listOf("avatar_medium", "avatar_thumb", "avatar_large")
             .firstNotNullOfOrNull { key ->
                 authorObj?.optJSONObject(key)?.optJSONArray("url_list")
@@ -178,6 +185,10 @@ object Douyin {
                 .replace(Regex("""#[^#\s]+"""), "")
                 .replace(Regex("""\s+"""), " ")
                 .trim(),
+            pageUrl = "https://www.douyin.com/video/$id",
+            authorUrl = if (secUid.isNotEmpty()) {
+                "https://www.douyin.com/user/$secUid"
+            } else "",
         )
     }
 
