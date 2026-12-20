@@ -42,6 +42,13 @@ snapshot_download(
     local_dir=work)
 PY
 
+# Genie-TTS checks GENIE_DATA_DIR (default ./GenieData) at import time
+# and interactively prompts to download if missing -> EOFError in CI.
+# Point it at the pre-downloaded copy above so import never prompts.
+export GENIE_DATA_DIR="$WORK/GenieData"
+test -d "$GENIE_DATA_DIR/chinese-hubert-base"
+test -f "$GENIE_DATA_DIR/speaker_encoder.onnx"
+
 # Convert base weights to ONNX (Genie layout, fp16 bins).
 python3 - <<'PY'
 import os, genie_tts as genie
