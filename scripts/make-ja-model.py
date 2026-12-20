@@ -14,10 +14,12 @@ Inputs (already converted on desktop / in CI):
   --out DIR          staging dir for release assets
 
 Outputs: all model files + ja_manifest.json (external-initializer
-map for Kotlin addExternalInitializers) + speaker_encoder
+map for Kotlin addExternalInitializers, plus a "files" array of
+name/size/sha256 for every other asset) + speaker_encoder
 externalized to fp16 bin (halves 185MB -> 93MB, embedding cosine
-0.999996 measured). Prints name/size/sha256 for every asset;
-paste ja_manifest.json line into JaModel.kt MANIFEST_* constants.
+0.999996 measured). JaModel.kt downloads ja_manifest.json first
+and verifies against "files", so CI conversion hashes need not
+match any local build; its hardcoded list is fallback only.
 
 CI hosting plan (workflow, not in repo checkout): a manual
 workflow_dispatch job installs python + Genie-TTS (pip, pinned),
@@ -125,6 +127,20 @@ def main():
     for onnx_name, (bin_name, dtype) in MODEL_BINS.items():
         manifest["models"][onnx_name] = manifest_entry(
             os.path.join(args.out, onnx_name), bin_name, dtype)
+    # "files": authoritative size/sha256 for JaModel verification.
+    # ja_manifest.json itself is excluded (it cannot hash itself);
+    # the app sanity-parses it instead.
+    files = []
+    for name in sorted(os.listdir(args.out)):
+        if name == "ja_manifest.json":
+            continue
+        p = os.path.join(args.out, name)
+        files.append({
+            "name": name,
+            "size": os.path.getsize(p),
+            "sha256": hashlib.sha256(open(p, "rb").read()).hexdigest(),
+        })
+    manifest["files"] = files
     with open(os.path.join(args.out, "ja_manifest.json"), "w") as f:
         json.dump(manifest, f, separators=(",", ":"))
 

@@ -136,15 +136,16 @@ class MainActivity : ComponentActivity() {
     private var qualitySteps = 8
     // 情绪预设：0 平静（默认）/ 1 开心 / 2 兴奋 / 3 笑声 / 4 害羞 /
     // 5 诱惑 / 6 难过 / 7 悲伤 / 8 生气 / 9 愤怒 / 10 偷摸 /
-    // 11 低语 / 12 叹息 / 13 休息 / 14 重点
+    // 11 低语 / 12 叹息 / 13 休息 / 14 重点 / 15 哼 / 16 御姐音 / 17 妩媚
     private var emotionPreset = 0
     private val emotionNames = listOf(
         "平静", "开心", "兴奋", "笑声", "害羞", "诱惑", "难过", "悲伤",
-        "生气", "愤怒", "偷摸", "低语", "叹息", "休息", "重点")
+        "生气", "愤怒", "偷摸", "低语", "叹息", "休息", "重点", "哼", "御姐音", "妩媚")
     private var speed = 1.0f
-    // 音效混响：0 录音室（干声）/ 1 浴室 / 2 电影院 / 3 广场 / 4 酒吧（随机）
+    // 音效：0 录音室 / 1 浴室 / 2 电影院 / 3 广场 / 4 酒吧（随机音乐）/
+    // 5 雨天 / 6 室内 / 7 车内 / 8 楼梯 / 9 商场 / 10 海边
     private var effectPreset = 0
-    private val effectNames = listOf("录音室", "浴室", "电影院", "广场", "酒吧")
+    private val effectNames = listOf("录音室", "浴室", "电影院", "广场", "酒吧", "雨天", "室内", "车内", "楼梯", "商场", "海边")
     private var restoredSpeed: Float? = null
     private var darkMode = true
     private var liquidGlass = true
@@ -156,7 +157,7 @@ class MainActivity : ComponentActivity() {
     private var voiceCardsContainer: LinearLayout? = null
     private var voiceSearchEmpty: TextView? = null
     private var backToTopBtn: Button? = null
-    private var generateFab: Button? = null
+    private var generateFab: FabIconView? = null
     private var regenBtn: Button? = null
     // Floating button state: false = 🎙 generate, true = ▶ play the
     // just-generated MP3 (long-press downloads it). Any script/voice/
@@ -209,7 +210,7 @@ class MainActivity : ComponentActivity() {
         selectedVoiceIndex = p.getInt("selected_voice", 0)
             .coerceIn(0, (allVoices().size - 1).coerceAtLeast(0))
         qualitySteps = if (p.getInt("quality_steps", 8) == 4) 4 else 8
-        effectPreset = p.getInt("effect_preset", 0).coerceIn(0, 4)
+        effectPreset = p.getInt("effect_preset", 0).coerceIn(0, 10)
         if (savedInstanceState != null) {
             restoredInput = savedInstanceState.getString("input")
             autoScriptText = savedInstanceState.getString("auto_script")
@@ -754,7 +755,7 @@ class MainActivity : ComponentActivity() {
             inputCard.addView(chipRow)
         }
         inputCard.addView(label(
-            "在文字前加[情绪]，这句就用这个情绪念；[停顿]停一下，[笑声]单独放就是笑声，[叹息]单独放就是叹气。",
+            "在文字前加[情绪]，这句就用这个情绪念；[停顿]停一下，[笑声]单独放就是笑声，[叹息]单独放就是叹气，[哼]单独放就是傲娇哼一声。连续多个标签可多选叠加，如[御姐音][妩媚]你好。",
             12.5f, color = subColor()).apply {
             setPadding(dp(2), dp(10), dp(2), 0)
         })
@@ -1389,11 +1390,9 @@ class MainActivity : ComponentActivity() {
 
         // 配音页左下角悬浮按钮（Dock 上方）：🎙 生成，生成成功后
         // 变 ▶ 播放（长按下载 MP3）；文案/音色/语速变化后恢复 🎙。
-        generateFab = Button(this).apply {
-            setText(if (fabPlayReady && lastFile?.exists() == true) "▶" else "🎙")
-            textSize = 26f
-            setTextColor(Color.WHITE)
-            setShadowLayer(3f, 0f, 1f, Color.argb(90, 0, 0, 0))
+        generateFab = FabIconView(this).apply {
+            state = if (fabPlayReady && lastFile?.exists() == true)
+                FabIconView.State.PLAY else FabIconView.State.MIC
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL; setColor(accentColor())
             }
@@ -2633,20 +2632,33 @@ class MainActivity : ComponentActivity() {
     // ZipVoice has no emotion switch; presets combine punctuation prosody
     // injection, a speed multiplier, and pitch/gain post-processing.
     // Preset 0 （平静） is a strict no-op everywhere.
+    /** Emotion mask helpers: bit i = preset i; consecutive tags
+     *  stack (multi-select), params combine in the DSP below. */
+    private fun emoList(mask: Int): List<Int> =
+        emotionNames.indices.filter { mask and (1 shl it) != 0 }
+    private fun emoLabel(mask: Int): String =
+        emoList(mask).filter { it != 0 }
+            .joinToString("+") { emotionNames[it] }
+
     private fun emotionText(
         chunk: String,
-        preset: Int,
+        mask: Int,
         isFirst: Boolean = true,
         isLast: Boolean = true,
         hasLaughter: Boolean = false,
     ): String {
-        if (preset == 0) return chunk
+        if (mask == 0 || mask == 1) return chunk
+        // Punctuation: strongest ending wins when stacked.
+        val preset = listOf(9, 2, 8, 1, 3, 15, 14, 5, 10,
+            4, 6, 7, 11, 12, 16, 17, 13)
+            .firstOrNull { mask and (1 shl it) != 0 } ?: 0
         var s = chunk.trimEnd()
         if (s.isEmpty()) return chunk
         val question = s.endsWith("？") || s.endsWith("?")
         s = when (preset) {
-            // 开心 / 笑声： bright single exclamation endings.
-            1, 3 -> s.replace("。", "！").replace("!", "！")
+            // 开心 / 笑声 / 哼： bright single exclamation endings
+            // (哼 tail rises, tsundere-style).
+            1, 3, 15 -> s.replace("。", "！").replace("!", "！")
                 .replace(Regex("！{2,}"), "！")
             // 愤怒： strongest triple-exclamation endings.
             9 -> s.replace("!", "！").replace("。", "！！！")
@@ -2656,8 +2668,8 @@ class MainActivity : ComponentActivity() {
                 .replace(Regex("(?<!！)！(?!！)"), "！！")
                 .replace("!", "！！")
                 .replace(Regex("！{3,}"), "！！")
-            // 害羞 / 难过 / 悲伤 / 低语 / 叹息： trailing-off endings.
-            4, 6, 7, 11, 12 -> s.replace("。", "…").replace("！", "…").replace("!", "…")
+            // 害羞/难过/悲伤/低语/叹息/御姐音/妩媚： trailing-off.
+            4, 6, 7, 11, 12, 16, 17 -> s.replace("。", "…").replace("！", "…").replace("!", "…")
                 .replace(Regex("…{2,}"), "…")
             5, 10 -> {
                 // 诱惑 / 偷摸： trailing-off endings + slight pauses after
@@ -2678,8 +2690,8 @@ class MainActivity : ComponentActivity() {
         }
         if (!question) {
             val suffix = when (preset) {
-                1, 3, 14 -> "！"; 2, 8 -> "！！"; 9 -> "！！！"
-                4, 5, 6, 7, 10, 11, 12, 13 -> "…"; else -> ""
+                1, 3, 14, 15 -> "！"; 2, 8 -> "！！"; 9 -> "！！！"
+                4, 5, 6, 7, 10, 11, 12, 13, 16, 17 -> "…"; else -> ""
             }
             // Drop a trailing soft punctuation so the ending lands cleanly.
             s = s.trimEnd('，', ',', '、', '；', ';', '：', ':')
@@ -2688,7 +2700,12 @@ class MainActivity : ComponentActivity() {
                 (preset == 13 && s.endsWith("。"))
             if (suffix.isNotEmpty() && !alreadyEnded) s += suffix
         }
-        if (preset == 12 && isFirst && !s.startsWith("唉")) {
+        if (mask and (1 shl 15) != 0 && isFirst && !s.startsWith("哼")) {
+            // Tsundere huff first, then the line in 哼 emotion.
+            // Standalone [哼] arrives as plain 哼 and is untouched.
+            s = "哼，$s"
+        }
+        if (mask and (1 shl 12) != 0 && isFirst && !s.startsWith("唉")) {
             // One drawn-out sigh, then speak. Repeated 唉…… sounded
             // staged; a single 唉 with breath decay reads natural.
             s = "唉，$s"
@@ -2703,11 +2720,13 @@ class MainActivity : ComponentActivity() {
     // the Bodle voice: 1.15 roughly halves the audio and squeezes the
     // words together, 0.82 stretches it ~1.7x), so keep the multipliers
     // close to 1.0. 偷摸 (10) keeps its user-approved 0.88.
-    private fun emotionSpeedMultiplier(preset: Int): Float = when (preset) {
-        1 -> 1.03f; 2 -> 1.05f; 3 -> 1.02f; 4 -> 0.95f; 5 -> 0.90f
-        6 -> 0.96f; 7 -> 0.90f; 8 -> 1.03f; 9 -> 1.06f; 10 -> 0.85f
-        11 -> 0.96f; 12 -> 0.92f; 13 -> 0.93f; 14 -> 0.94f
-        else -> 1.0f
+    private val emoSpeed = floatArrayOf(
+        1f, 1.03f, 1.05f, 1.02f, 0.95f, 0.90f, 0.96f, 0.90f, 1.03f,
+        1.06f, 0.85f, 0.96f, 0.92f, 0.93f, 0.94f, 0.94f, 0.92f, 0.88f)
+    private fun emotionSpeedMultiplier(mask: Int): Float {
+        var m = 1f
+        for (i in emoList(mask)) m *= emoSpeed[i]
+        return m.coerceIn(0.80f, 1.12f)
     }
 
     /**
@@ -2716,19 +2735,19 @@ class MainActivity : ComponentActivity() {
      * pitch-shifted presets; cubic interpolation plus a gentle
      * anti-alias lowpass when decimating (pitch > 1) keeps it clean.
      */
-    private fun applyEmotionAudio(samples: FloatArray, preset: Int): FloatArray {
-        if (preset == 0 || samples.isEmpty()) return samples
-        val pitch = when (preset) {
-            1 -> 1.06f; 2 -> 1.10f; 3 -> 1.04f; 4 -> 1.05f; 5 -> 0.96f
-            6 -> 0.94f; 7 -> 0.92f; 8 -> 1.03f; 9 -> 1.06f; 10 -> 0.92f
-            11 -> 0.98f; 12 -> 0.98f; 13 -> 0.93f; 14 -> 1.02f
-            else -> 1.0f
-        }
-        val gain = when (preset) {
-            1, 8 -> 1.1f; 3 -> 1.0f; 2 -> 1.15f; 4, 7 -> 0.8f; 5, 13 -> 0.85f; 12 -> 0.9f
-            6 -> 0.9f; 9 -> 1.2f; 10 -> 0.26f; 11 -> 0.45f; 14 -> 1.12f
-            else -> 1.0f
-        }
+    private fun applyEmotionAudio(samples: FloatArray, mask: Int): FloatArray {
+        if (mask == 0 || mask == 1 || samples.isEmpty()) return samples
+        val presets = emoList(mask).filter { it != 0 }
+        val pitchTable = floatArrayOf(
+            1f, 1.06f, 1.10f, 1.04f, 1.05f, 0.96f, 0.94f, 0.92f, 1.03f,
+            1.06f, 0.92f, 0.98f, 0.98f, 0.93f, 1.02f, 1.04f, 0.90f, 0.97f)
+        val gainTable = floatArrayOf(
+            1f, 1.1f, 1.15f, 1.0f, 0.8f, 0.85f, 0.9f, 0.8f, 1.1f,
+            1.2f, 0.26f, 0.45f, 0.9f, 0.85f, 1.12f, 0.95f, 1.0f, 0.88f)
+        var pitch = 1f; var gain = 1f
+        for (i in presets) { pitch *= pitchTable[i]; gain *= gainTable[i] }
+        pitch = pitch.coerceIn(0.85f, 1.18f)
+        gain = gain.coerceIn(0.18f, 1.25f)
         // Anti-alias pre-filter when the resample decimates (pitch > 1):
         // content above the new Nyquist would fold back as buzz.
         val src = if (pitch > 1f) {
@@ -2745,8 +2764,29 @@ class MainActivity : ComponentActivity() {
         val out = FloatArray(outSize)
         fun at(index: Int): Float =
             src[index.coerceIn(0, src.size - 1)]
+        // 哼 pitch contour: standalone short huff rises then falls
+        // (傲娇哼声); longer line keeps base pitch and lifts the
+        // last quarter (尾音上扬). Other presets: constant pitch.
+        var varPos = 0.0
         for (i in 0 until outSize) {
-            val pos = i * pitch
+            val pos = if (15 in presets || 17 in presets) {
+                val t = i.toFloat() / outSize
+                val contour = if (17 in presets) {
+                    // 妩媚: soft base, tail rises and drags.
+                    if (t < 0.7f) pitch
+                    else pitch + 0.10f * ((t - 0.7f) / 0.3f)
+                } else if (outSize < 24000) {
+                    // ~<1s: 1.00 -> 1.18 (40%) -> 0.98
+                    if (t < 0.4f) 1.0f + 0.18f * (t / 0.4f)
+                    else 1.18f - 0.20f * ((t - 0.4f) / 0.6f)
+                } else {
+                    if (t < 0.75f) pitch
+                    else pitch + 0.12f * ((t - 0.75f) / 0.25f)
+                }
+                val p = varPos
+                varPos += contour
+                p.toFloat()
+            } else i * pitch
             val idx = pos.toInt().coerceAtMost(src.size - 1)
             val frac = pos - idx
             // Catmull-Rom cubic through the four neighbouring samples.
@@ -2765,23 +2805,34 @@ class MainActivity : ComponentActivity() {
             else if (v < -0.95f) v = -0.95f + (v + 0.95f) / (1f - (v + 0.95f) * 20f)
             out[i] = v.coerceIn(-1f, 1f)
         }
-        when (preset) {
-            // 害羞/诱惑： soft and breathy; 偷摸： most muffled/quiet;
-            // 低语： breathier, less muffled; 休息： gentle lowpass only.
-            // Breath levels cut ~40% (v1.3.10): the old levels read as
-            // static/电流音 rather than breath, esp. 偷摸/低语.
-            4 -> whisperify(out, alpha = 0.50f, noiseLevel = 0.07f)
-            5 -> whisperify(out, alpha = 0.45f, noiseLevel = 0.13f)
-            7 -> whisperify(out, alpha = 0.45f, noiseLevel = 0.06f)
-            10 -> whisperify(out, alpha = 0.18f, noiseLevel = 0.22f)
-            11 -> whisperify(out, alpha = 0.30f, noiseLevel = 0.23f)
-            12 -> whisperify(out, alpha = 0.50f, noiseLevel = 0.08f)
-            13 -> whisperify(out, alpha = 0.60f, noiseLevel = 0f)
+        // Breath/muffle combine when stacked: most muffled alpha,
+        // strongest breath (capped), 妩媚 echo on top.
+        val whisperParams = mapOf(
+            4 to (0.50f to 0.07f), 5 to (0.45f to 0.13f),
+            7 to (0.45f to 0.06f), 10 to (0.18f to 0.22f),
+            11 to (0.30f to 0.23f), 12 to (0.50f to 0.08f),
+            13 to (0.60f to 0f), 15 to (0.65f to 0.06f),
+            16 to (0.72f to 0.02f), 17 to (0.45f to 0.16f))
+        val wp = presets.mapNotNull { whisperParams[it] }
+        if (wp.isNotEmpty()) {
+            whisperify(out,
+                alpha = wp.minOf { it.first },
+                noiseLevel = wp.maxOf { it.second }.coerceAtMost(0.30f))
         }
-        if (preset == 3 || preset == 12) {
+        if (17 in presets) {
+            val srcCopy = out.copyOf()
+            val d1 = 2160; val d2 = 4320 // 90/180ms @24kHz
+            for (i in out.indices) {
+                var v = out[i]
+                if (i - d1 >= 0) v += srcCopy[i - d1] * 0.10f
+                if (i - d2 >= 0) v += srcCopy[i - d2] * 0.05f
+                out[i] = v.coerceIn(-0.98f, 0.98f)
+            }
+        }
+        if (3 in presets || 12 in presets) {
             // Laugh/sigh taper off instead of stopping abruptly:
             // gentle quadratic decay over the whole segment.
-            val depth = if (preset == 3) 0.35f else 0.45f
+            val depth = if (12 in presets) 0.45f else 0.35f
             for (i in out.indices) {
                 val t = i.toFloat() / out.size
                 out[i] *= 1f - depth * t * t
@@ -2956,7 +3007,12 @@ class MainActivity : ComponentActivity() {
     /**
      * 音效混响 (Schroeder: 4 damped combs + 2 allpasses, O(n)).
      * 0 录音室 dry no-op; 1 浴室 small/bright/short; 2 电影院 big/long;
-     * 3 广场 open echo taps; 4 酒吧 synthesized background music
+     * 3 广场 open echo taps; 5 雨天 soft rain bed + light reverb;
+     * 6 室内 small-room natural reverb; 7 车内 muffled/close with
+     * low-frequency resonance; 8 楼梯 stairwell discrete reflections
+     * with long predelay; 9 商场 big-space reverb + very low
+     * crowd murmur bed; 10 海边 slow-swell wave bed + open light
+     * reverb; 4 酒吧 synthesized background music
      * (bass + chord pad + soft drums + pluck melody, random key/
      * tempo/progression every generation) under a lightly reverbed
      * voice. Returns
@@ -2988,6 +3044,35 @@ class MainActivity : ComponentActivity() {
                 roomScale = 2.2f; feedback = 0.66f; wet = 0.26f
                 damp = 0.50f; predelayMs = 20f; tailSec = 1.4f
                 echoTaps = listOf(180f to 0.16f, 360f to 0.09f)
+            }
+            5 -> { // 雨天: light reverb; rain bed mixed in below
+                roomScale = 0.8f; feedback = 0.50f; wet = 0.14f
+                damp = 0.45f; predelayMs = 12f; tailSec = 1.2f
+            }
+            6 -> { // 室内: small room, natural short reverb
+                roomScale = 0.7f; feedback = 0.55f; wet = 0.18f
+                damp = 0.40f; predelayMs = 10f; tailSec = 0.7f
+            }
+            7 -> { // 车内: tiny cabin, very short damped reverb;
+                // muffle + LF resonance applied after the loop
+                roomScale = 0.35f; feedback = 0.40f; wet = 0.12f
+                damp = 0.65f; predelayMs = 4f; tailSec = 0.4f
+            }
+            8 -> { // 楼梯: hard stairwell, long predelay + discrete
+                // reflections bouncing down the flights
+                roomScale = 1.4f; feedback = 0.72f; wet = 0.30f
+                damp = 0.30f; predelayMs = 70f; tailSec = 1.6f
+                echoTaps = listOf(
+                    120f to 0.20f, 240f to 0.14f,
+                    380f to 0.09f, 540f to 0.05f)
+            }
+            9 -> { // 商场: big space; crowd murmur mixed in below
+                roomScale = 1.8f; feedback = 0.78f; wet = 0.30f
+                damp = 0.42f; predelayMs = 30f; tailSec = 1.6f
+            }
+            10 -> { // 海边: open light reverb; waves mixed in below
+                roomScale = 1.2f; feedback = 0.55f; wet = 0.16f
+                damp = 0.50f; predelayMs = 18f; tailSec = 1.4f
             }
             else -> { // 酒吧: light room; the music is mixed in below
                 roomScale = 1.0f; feedback = 0.55f; wet = 0.15f
@@ -3039,6 +3124,10 @@ class MainActivity : ComponentActivity() {
             out[i] = dry * (1f - wet * 0.5f) + v * wet + echo
         }
         if (preset == 4) mixBarMusic(out, x, sampleRate, rnd)
+        if (preset == 5) mixRain(out, sampleRate, rnd)
+        if (preset == 7) carCabin(out, sampleRate)
+        if (preset == 9) mixCrowd(out, sampleRate, rnd)
+        if (preset == 10) mixWaves(out, sampleRate, rnd)
         // Fade the last 300ms so reverb/music tail does not stop
         // dead (audible as a cut-off rumble in 酒吧）.
         val fadeTail = minOf((sampleRate * 0.3f).toInt(), n)
@@ -3057,6 +3146,114 @@ class MainActivity : ComponentActivity() {
             for (i in out.indices) out[i] *= scale
         }
         return out
+    }
+
+    /**
+     * 雨天 rain bed: heavily lowpassed (pink-ish) noise, slow
+     * swells, gentle patter modulation. No high-frequency hiss
+     * band, so it cannot read as 电流音； level ~-28dB under voice,
+     * faded in/out over the take + tail.
+     */
+    private fun mixRain(out: FloatArray, sampleRate: Int,
+                        rnd: java.util.Random) {
+        var lp1 = 0f; var lp2 = 0f
+        val fade = minOf(sampleRate / 2, out.size / 2)
+        for (i in out.indices) {
+            val white = rnd.nextFloat() * 2f - 1f
+            // Two cascaded one-poles (~1.2kHz) -> soft pink rain.
+            lp1 += 0.28f * (white - lp1)
+            lp2 += 0.28f * (lp1 - lp2)
+            val t = i.toFloat() / sampleRate
+            // Slow swell + faint patter, deterministic-ish per take.
+            val swell = 0.8f + 0.2f *
+                kotlin.math.sin(2f * Math.PI.toFloat() * 0.11f * t)
+            val patter = 0.9f + 0.1f *
+                kotlin.math.sin(2f * Math.PI.toFloat() * 7.3f * t +
+                    kotlin.math.sin(2f * Math.PI.toFloat() * 0.9f * t))
+            val env = when {
+                i < fade -> i.toFloat() / fade
+                i > out.size - fade ->
+                    (out.size - i).toFloat() / fade
+                else -> 1f
+            }
+            out[i] += lp2 * 0.16f * swell * patter * env
+        }
+    }
+
+    /**
+     * 商场 crowd murmur: band-limited (lowpassed, ~400-900Hz feel
+     * via cascaded one-poles minus slow pole) noise with random
+     * slow amplitude wander from several detuned swells, very low
+     * level (~-34dB) so it reads as distant chatter, no hiss band.
+     */
+    private fun mixCrowd(out: FloatArray, sampleRate: Int,
+                         rnd: java.util.Random) {
+        var lp = 0f; var slow = 0f
+        val fade = minOf(sampleRate / 2, out.size / 2)
+        val ph = FloatArray(4) { rnd.nextFloat() * 6.28f }
+        val fr = floatArrayOf(0.13f, 0.29f, 0.47f, 0.71f)
+        for (i in out.indices) {
+            val white = rnd.nextFloat() * 2f - 1f
+            lp += 0.16f * (white - lp)
+            slow += 0.012f * (lp - slow)
+            val band = lp - slow
+            val t = i.toFloat() / sampleRate
+            var swell = 0.75f
+            for (k in 0..3) {
+                swell += 0.09f * kotlin.math.sin(
+                    2f * Math.PI.toFloat() * fr[k] * t + ph[k])
+            }
+            val env = when {
+                i < fade -> i.toFloat() / fade
+                i > out.size - fade -> (out.size - i).toFloat() / fade
+                else -> 1f
+            }
+            out[i] += band * 0.14f * swell * env
+        }
+    }
+
+    /**
+     * 海边 waves: heavily lowpassed noise with slow ~9s swell
+     * cycles (wash in/out), soft top end only, level ~-26dB peak
+     * of swell, faded over the take + tail. No hiss band.
+     */
+    private fun mixWaves(out: FloatArray, sampleRate: Int,
+                         rnd: java.util.Random) {
+        var lp1 = 0f; var lp2 = 0f
+        val fade = minOf(sampleRate / 2, out.size / 2)
+        val phase = rnd.nextFloat() * 6.28f
+        for (i in out.indices) {
+            val white = rnd.nextFloat() * 2f - 1f
+            lp1 += 0.20f * (white - lp1)
+            lp2 += 0.20f * (lp1 - lp2)
+            val t = i.toFloat() / sampleRate
+            val cyc = 0.5f + 0.5f * kotlin.math.sin(
+                2f * Math.PI.toFloat() * t / 9f + phase)
+            val swell = 0.25f + 0.75f * cyc * cyc
+            val env = when {
+                i < fade -> i.toFloat() / fade
+                i > out.size - fade -> (out.size - i).toFloat() / fade
+                else -> 1f
+            }
+            out[i] += lp2 * 0.20f * swell * env
+        }
+    }
+
+    /**
+     * 车内 cabin: lowpass muffle (~2.5kHz one-pole) + low shelf
+     * resonance (slow one-pole added back) for close, boomy cabin
+     * feel. Applied to voice+reverb together.
+     */
+    private fun carCabin(out: FloatArray, sampleRate: Int) {
+        var lp = 0f; var lf = 0f
+        // alpha for ~2.5kHz at 24kHz; scale roughly with rate.
+        val a = (0.48f * 24000f / sampleRate).coerceIn(0.1f, 0.9f)
+        val aLf = (0.04f * 24000f / sampleRate).coerceIn(0.01f, 0.2f)
+        for (i in out.indices) {
+            lp += a * (out[i] - lp)
+            lf += aLf * (out[i] - lf)
+            out[i] = lp * 0.92f + lf * 0.55f
+        }
     }
 
     /**
@@ -3269,6 +3466,9 @@ class MainActivity : ComponentActivity() {
         "叹息" to "先叹一口气再说话；单独放就是一声叹气。\n示例：[叹息]又失败了…",
         "休息" to "慢、软、放松，懒洋洋的语气。\n示例：[休息]躺一会儿吧…",
         "重点" to "放慢加重，强调这句话。\n示例：[重点]记住，明天九点！",
+        "哼" to "傲娇哼声：先哼一声再说话，语速稍慢、尾音上扬、带鼻音气声；单独放就是短促哼一声。\n示例：[哼]才不是为你准备的呢！",
+        "御姐音" to "成熟低音，语速稍慢、音调压低、尾音拖长，姐姐的感觉。\n示例：[御姐音]过来，坐下慢慢说…",
+        "妩媚" to "气声加重、语速放慢、尾音上扬拖长，带一点轻混响。\n示例：[妩媚]今晚别走了…",
         "停顿" to "停一下（约0.6秒）再继续，不改变情绪。\n示例：你好[停顿]我们走吧",
     )
 
@@ -3283,7 +3483,8 @@ class MainActivity : ComponentActivity() {
         }
         content.addView(label("[$name]", 24f, bold = true, color = green))
         content.addView(label(
-            emotionDescriptions[name] ?: "", 16f, color = textColor()).apply {
+            (emotionDescriptions[name] ?: "") +
+                "\n可多选叠加：连续多个标签如[御姐音][妩媚]你好，效果叠加。", 16f, color = textColor()).apply {
             setPadding(0, dp(14), 0, 0)
         })
         lateinit var dialog: android.app.Dialog
@@ -3336,7 +3537,7 @@ class MainActivity : ComponentActivity() {
     // emotion, or a [停顿] silence.
     private sealed class GenJob {
         data class Speech(
-            val text: String, val emotion: Int,
+            val text: String, val emotion: Int, // bitmask, bit i = preset i
             val isFirst: Boolean, val isLast: Boolean,
             val hasLaughter: Boolean,
             // Kana segment: GPT-SoVITS true clone instead of
@@ -3351,7 +3552,9 @@ class MainActivity : ComponentActivity() {
      * "[开心]你好[停顿][兴奋]一块去玩呀！[笑声]".
      * Text before the first tag uses [defaultEmotion] (the picker row);
      * each tag sets the emotion for the text after it until the next
-     * tag. [停顿] becomes ~0.6s of silence and keeps the emotion.
+     * tag; CONSECUTIVE tags stack (multi-select, e.g.
+     * [御姐音][妩媚]你好 = combined params, strongest punctuation).
+     * [停顿] becomes ~0.6s of silence and keeps the emotion.
      * [笑声] with text after it is the laugh emotion for that text;
      * [笑声] with no text after it (end, or another tag next) is a
      * standalone laugh and leaves the current emotion unchanged.
@@ -3388,7 +3591,7 @@ class MainActivity : ComponentActivity() {
 
     private fun parseEmotionJobs(text: String, defaultEmotion: Int): List<GenJob> {
         val tagRegex = Regex(
-            "\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|悲伤|生气|愤怒|偷摸|低语|叹息|休息|重点|停顿)\\]")
+            "\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|悲伤|生气|愤怒|偷摸|低语|叹息|休息|重点|哼|御姐音|妩媚|停顿)\\]")
         // Tokenize into tag names and the text between them.
         val tokens = mutableListOf<Pair<Boolean, String>>() // isTag to value
         var pos = 0
@@ -3402,12 +3605,10 @@ class MainActivity : ComponentActivity() {
         if (pos < text.length) tokens.add(false to text.substring(pos))
 
         val jobs = mutableListOf<GenJob>()
-        var current = defaultEmotion
+        var currentMask = 1 shl defaultEmotion
+        var pendingMask = 0 // tags seen since last text (stacking)
         fun addSegment(segment: String, emotion: Int) {
             if (hasKana(segment)) {
-                // Japanese: keep raw text for GPT-SoVITS, split on
-                // sentence punctuation, cap chunk length (t2s loop
-                // is autoregressive; long chunks leak/drift).
                 val chunks = splitJapanese(segment)
                 chunks.forEachIndexed { i, chunk ->
                     jobs.add(GenJob.Speech(
@@ -3427,37 +3628,64 @@ class MainActivity : ComponentActivity() {
                     hasLaughter = hasLaughter))
             }
         }
+        fun flushStandalone(mask: Int) {
+            // Trailing special tags with no following text speak
+            // themselves (stacked DSP), in tag order.
+            for (idx in listOf(15, 3, 12)) {
+                if (mask and (1 shl idx) == 0) continue
+                val text = when (idx) {
+                    15 -> "哼"; 3 -> "哈哈"; else -> "唉…"
+                }
+                jobs.add(GenJob.Speech(
+                    text, mask,
+                    isFirst = true, isLast = true,
+                    hasLaughter = idx == 3))
+            }
+        }
         tokens.forEachIndexed { i, (isTag, value) ->
             if (!isTag) {
-                if (value.isNotBlank()) addSegment(value, current)
+                if (value.isNotBlank()) {
+                    if (pendingMask != 0) {
+                        currentMask = pendingMask; pendingMask = 0
+                    }
+                    addSegment(value, currentMask)
+                }
             } else if (value == "停顿") {
+                if (pendingMask != 0) {
+                    if (pendingMask and ((1 shl 15) or (1 shl 3) or
+                            (1 shl 12)) != 0) {
+                        flushStandalone(pendingMask)
+                    } else {
+                        currentMask = pendingMask
+                    }
+                    pendingMask = 0
+                }
                 jobs.add(GenJob.Pause)
-            } else if (value == "叹息") {
-                val next = tokens.getOrNull(i + 1)
-                if (next != null && !next.first &&
-                    next.second.any { it.isLetterOrDigit() }) {
-                    current = 12 // sigh emotion for the following text
-                } else {
-                    // Standalone sigh; emotionText sees 唉 already and
-                    // won't prepend another.
-                    jobs.add(GenJob.Speech(
-                        "唉…", 12,
-                        isFirst = true, isLast = true, hasLaughter = false))
-                }
-            } else if (value == "笑声") {
-                val next = tokens.getOrNull(i + 1)
-                if (next != null && !next.first &&
-                    next.second.any { it.isLetterOrDigit() }) {
-                    current = 3 // laugh emotion for the following text
-                } else {
-                    // Standalone laugh; hasLaughter=true stops emotionText
-                    // wrapping it in even more 哈哈哈.
-                    jobs.add(GenJob.Speech(
-                        "哈哈", 3,
-                        isFirst = true, isLast = true, hasLaughter = true))
-                }
             } else {
-                current = emotionNames.indexOf(value).coerceAtLeast(0)
+                val idx = emotionNames.indexOf(value).coerceAtLeast(0)
+                // 平静 resets the stack; others accumulate while
+                // tags are consecutive (pendingMask != 0).
+                pendingMask = if (idx == 0) 1
+                    else pendingMask or (1 shl idx)
+                val next = tokens.getOrNull(i + 1)
+                val nextIsText = next != null && !next.first &&
+                    next.second.any { it.isLetterOrDigit() }
+                val nextIsTag = next != null && next.first &&
+                    next.second != "停顿"
+                if (!nextIsText && !nextIsTag) {
+                    // End (or pause next): specials speak themselves,
+                    // plain trailing tags just set current emotion.
+                    if (pendingMask and ((1 shl 15) or (1 shl 3) or
+                            (1 shl 12)) != 0 &&
+                        !(next != null && next.first)) {
+                        flushStandalone(pendingMask)
+                    } else if (pendingMask and ((1 shl 15) or (1 shl 3) or
+                            (1 shl 12)) == 0) {
+                        currentMask = pendingMask
+                    }
+                    // pause-next special case handled at 停顿 above
+                    if (!(next != null && next.first)) pendingMask = 0
+                }
             }
         }
         // A pause with nothing before/after it is just dead air.
@@ -3481,7 +3709,7 @@ class MainActivity : ComponentActivity() {
         }
         fabPlayReady = false
         generateFab?.apply {
-            setText("🎙")
+            state = FabIconView.State.MIC
             contentDescription = "生成配音"
             isEnabled = true
             setAlpha(1f)
@@ -3492,7 +3720,7 @@ class MainActivity : ComponentActivity() {
         fabPlayReady = true
         regenBtn?.apply { isEnabled = true; alpha = 1f }
         generateFab?.apply {
-            setText("▶")
+            state = FabIconView.State.PLAY
             contentDescription = "播放配音，长按下载"
             isEnabled = true
             setAlpha(1f)
@@ -3507,7 +3735,7 @@ class MainActivity : ComponentActivity() {
         }
         if (fabPlayReady) {
             generateFab?.apply {
-                setText(if (playing) "⏸" else "▶")
+                state = if (playing) FabIconView.State.PAUSE else FabIconView.State.PLAY
                 contentDescription =
                     if (playing) "暂停播放，长按下载" else "播放配音，长按下载"
             }
@@ -3556,7 +3784,7 @@ class MainActivity : ComponentActivity() {
         // Keep the FAB tappable so a model download can be cancelled;
         // play/share are disabled so they cannot grab the half-written
         // last.mp3 or queue behind this generation with a stale name.
-        generateFab?.apply { isEnabled = true; setAlpha(0.6f); setText("◌") }
+        generateFab?.apply { isEnabled = true; setAlpha(0.6f); state = FabIconView.State.BUSY }
         regenBtn?.apply { isEnabled = false; alpha = 0.45f }
         if (::playBtn.isInitialized) { playBtn.isEnabled = false; playBtn.alpha = 0.45f }
         if (::shareIconBtn.isInitialized) {
@@ -3599,9 +3827,8 @@ class MainActivity : ComponentActivity() {
                         }
                         is GenJob.Speech -> {
                             speechIndex++
-                            val emoTag = if (job.emotion != 0) {
-                                "（${emotionNames[job.emotion]}）"
-                            } else ""
+                            val emoTag = emoLabel(job.emotion)
+                                .let { if (it.isEmpty()) "" else "（$it）" }
                             setStatus("正在生成第 $speechIndex/${speechJobs.size} 段$emoTag…\n「${job.text.take(40)}」")
                             val segmentSamples: FloatArray
                             if (job.isJapanese) {
@@ -3654,7 +3881,7 @@ class MainActivity : ComponentActivity() {
                                 trimSegmentArtifacts(
                                     segmentSamples, sampleRate,
                                     skipHead = job.text.trim() in
-                                        listOf("哈哈", "唉…", "唉")),
+                                        listOf("哈哈", "唉…", "唉", "哼")),
                                 job.emotion)
                             fadeSegmentEdges(segment, sampleRate)
                             for (s in segment) all.add(s)
@@ -3700,15 +3927,16 @@ class MainActivity : ComponentActivity() {
                         fabPlayReady = false
                         regenBtn?.apply { isEnabled = true; alpha = 1f }
                         generateFab?.apply {
-                            setText("🎙"); isEnabled = true; setAlpha(1f)
+                            state = FabIconView.State.MIC; isEnabled = true; setAlpha(1f)
                             contentDescription = "生成配音"
                         }
                     } else setFabPlayReady()
-                    val usedEmotions = speechJobs.map { it.emotion }.distinct()
+                    val usedEmotions = speechJobs.map { it.emotion }
+                        .distinct().filter { emoLabel(it).isNotEmpty() }
                     val emoTag = when {
                         usedEmotions.size > 1 -> "（多情绪）"
-                        usedEmotions.singleOrNull()?.let { it != 0 } == true ->
-                            "（${emotionNames[usedEmotions[0]]}）"
+                        usedEmotions.size == 1 ->
+                            "（${emoLabel(usedEmotions[0])}）"
                         else -> ""
                     }
                     val tail = if (genDirty) {
@@ -3728,7 +3956,7 @@ class MainActivity : ComponentActivity() {
                         // Direct restore (resetFabToGenerate would see
                         // generating=false now, but keep it explicit).
                         generateFab?.apply {
-                            setText("🎙"); isEnabled = true; setAlpha(1f)
+                            state = FabIconView.State.MIC; isEnabled = true; setAlpha(1f)
                             contentDescription = "生成配音"
                         }
                     }
@@ -3871,7 +4099,7 @@ class MainActivity : ComponentActivity() {
         val raw = generatedScript
             ?: if (::input.isInitialized) input.text.toString() else ""
         val cleaned = raw
-            .replace(Regex("\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|悲伤|生气|愤怒|偷摸|低语|叹息|休息|重点|停顿)]"), "")
+            .replace(Regex("\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|悲伤|生气|愤怒|偷摸|低语|叹息|休息|重点|哼|御姐音|妩媚|停顿)]"), "")
             .replace(Regex("[/\\\\:*?\"<>|\\r\\n\\t]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim().trim('.', ' ')
@@ -4631,7 +4859,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Bottom-sheet picker over the 15 emotions (manual override). */
+    /** Bottom-sheet picker over the 18 emotions (manual override). */
     private fun showEmotionPicker(current: String, onPick: (String) -> Unit) {
         val green = accentColor()
         val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE

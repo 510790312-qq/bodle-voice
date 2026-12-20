@@ -293,3 +293,83 @@ class ShareIconView(context: Context) : View(context) {
         return true
     }
 }
+
+/**
+ * Floating generate/play button icon, self-drawn vector (white on
+ * the accent circle background set by the host): rounded play
+ * triangle, pause bars, microphone, and a busy ring. Replaces
+ * emoji/glyph text (🎙/▶/⏸/◌), which rendered inconsistently.
+ */
+class FabIconView(context: Context) : View(context) {
+    enum class State { MIC, PLAY, PAUSE, BUSY }
+
+    var state: State = State.MIC
+        set(value) {
+            if (field != value) { field = value; invalidate() }
+        }
+
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL; color = Color.WHITE
+    }
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; color = Color.WHITE
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    init { isClickable = true }
+
+    override fun onDraw(canvas: Canvas) {
+        // 24x24 unit space centred in the circular button.
+        val s = minOf(width, height) / 44f
+        canvas.save()
+        canvas.translate(width / 2f, height / 2f)
+        canvas.scale(s, s)
+        canvas.translate(-12f, -12f)
+        when (state) {
+            State.PLAY -> {
+                // Rounded-corner triangle, optically centred right.
+                val p = Path().apply {
+                    moveTo(9.2f, 6.4f)
+                    lineTo(17.6f, 10.9f)
+                    quadTo(19.0f, 12f, 17.6f, 13.1f)
+                    lineTo(9.2f, 17.6f)
+                    quadTo(7.6f, 18.4f, 7.6f, 16.6f)
+                    lineTo(7.6f, 7.4f)
+                    quadTo(7.6f, 5.6f, 9.2f, 6.4f)
+                    close()
+                }
+                canvas.drawPath(p, fill)
+            }
+            State.PAUSE -> {
+                canvas.drawRoundRect(
+                    RectF(7.4f, 6f, 10.6f, 18f), 1.6f, 1.6f, fill)
+                canvas.drawRoundRect(
+                    RectF(13.4f, 6f, 16.6f, 18f), 1.6f, 1.6f, fill)
+            }
+            State.MIC -> {
+                // Capsule mic body.
+                canvas.drawRoundRect(
+                    RectF(9.4f, 3.6f, 14.6f, 13.4f), 2.6f, 2.6f, fill)
+                // Cradle arc.
+                stroke.strokeWidth = 1.9f
+                canvas.drawArc(
+                    RectF(6.2f, 7.6f, 17.8f, 17.6f),
+                    15f, 150f, false, stroke)
+                // Stem + base.
+                canvas.drawLine(12f, 17.2f, 12f, 20.2f, stroke)
+                canvas.drawLine(8.8f, 20.4f, 15.2f, 20.4f, stroke)
+            }
+            State.BUSY -> {
+                stroke.strokeWidth = 2.1f
+                canvas.drawArc(
+                    RectF(6f, 6f, 18f, 18f), -60f, 270f, false, stroke)
+            }
+        }
+        canvas.restore()
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+}
