@@ -7,6 +7,8 @@ import ai.onnxruntime.OrtSession
 import android.content.Context
 import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -89,10 +91,39 @@ object JaEngine {
         val store = File(modelDir, "libonnxruntime4j_jni.so")
         val loadDir = File(context.codeCacheDir, "ja-engine").apply { mkdirs() }
         val loadFile = File(loadDir, store.name)
-        if (!loadFile.exists() || loadFile.length() != store.length()) {
-            store.copyTo(loadFile, overwrite = true)
+        // The downloaded JNI lib (onnxruntime-android 1.28.0, the
+        // newest on Maven) requires symbol version VERS_1.28.0,
+        // but sherpa-onnx bundles core 1.28.2 exporting only
+        // VERS_1.28.2, so dlopen failed with UnsatisfiedLinkError
+        // (an Error, uncaught -> crash on first Japanese use).
+        // The ORT C API is version-negotiated (GetApi(28)), so
+        // rewriting the version-need string to 1.28.2 is safe;
+        // verified the string occurs exactly once in the .so.
+        val patched = File(loadDir, "libonnxruntime4j_jni-patched.so")
+        if (!patched.exists() || patched.length() != store.length()) {
+            val bytes = store.readBytes()
+            val from = "VERS_1.28.0".toByteArray(Charsets.US_ASCII)
+            val to = "VERS_1.28.2".toByteArray(Charsets.US_ASCII)
+            var hits = 0
+            for (i in 0..bytes.size - from.size) {
+                var match = true
+                for (j in from.indices) {
+                    if (bytes[i + j] != from[j]) { match = false; break }
+                }
+                if (match) {
+                    to.copyInto(bytes, i); hits++
+                }
+            }
+            log(context, "jni version patch hits=$hits")
+            val tmp = File(loadDir, patched.name + ".tmp")
+            tmp.writeBytes(bytes)
+            if (patched.exists()) patched.delete()
+            if (!tmp.renameTo(patched)) {
+                tmp.copyTo(patched, overwrite = true); tmp.delete()
+            }
         }
-        System.load(loadFile.absolutePath)
+        patched.setReadable(true, false)
+        System.load(patched.absolutePath)
         jniLoaded = true
     }
 
@@ -144,7 +175,13 @@ object JaEngine {
             ?.optJSONObject(onnxName)
         if (entry != null) {
             val binFile = File(modelDir, entry.getString("bin"))
-            val binBytes = binFile.readBytes()
+            // Memory-map the weight bin instead of readBytes():
+            // hubert bin is 180MB and t2s_shared 147MB; holding the
+            // bytes plus fp32 copies on the Java heap OOMed phones.
+            val channel = RandomAccessFile(binFile, "r").channel
+            val binMap = channel.map(
+                FileChannel.MapMode.READ_ONLY, 0, binFile.length())
+                .order(ByteOrder.LITTLE_ENDIAN)
             val fp16 = entry.optString("bin_dtype", "fp16") == "fp16"
             val tensors = entry.getJSONArray("tensors")
             val external = HashMap<String, OnnxTensorLike>()
@@ -158,25 +195,31 @@ object JaEngine {
                     dimsJson.getLong(it)
                 }
                 val count = (length / 4).toInt()
-                val buf = FloatBuffer.allocate(count)
+                // Direct buffer: fp32 weights live in native memory,
+                // not the capped Java heap.
+                val buf = ByteBuffer.allocateDirect(count * 4)
+                    .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
                 if (fp16) {
                     val start = (offset / 2).toInt()
+                    val shorts = binMap.duplicate()
+                        .order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
                     for (j in 0 until count) {
-                        val bits = (binBytes[start + j * 2].toInt() and 0xFF) or
-                            ((binBytes[start + j * 2 + 1].toInt() and 0xFF) shl 8)
-                        buf.put(j, halfToFloat(bits))
+                        buf.put(j, halfToFloat(
+                            shorts.get(start + j).toInt() and 0xFFFF))
                     }
                 } else {
-                    val bb = ByteBuffer.wrap(
-                        binBytes, offset.toInt(), length.toInt())
+                    val slice = binMap.duplicate()
                         .order(ByteOrder.LITTLE_ENDIAN)
-                    buf.put(bb.asFloatBuffer())
+                    slice.position(offset.toInt())
+                    slice.limit((offset + length).toInt())
+                    buf.put(slice.asFloatBuffer())
                 }
                 buf.rewind()
                 val tensor = OnnxTensor.createTensor(env, buf, dims)
                 external[name] = tensor
                 keepAlive.add(tensor)
             }
+            try { channel.close() } catch (e: Exception) {}
             opts.addExternalInitializers(external)
         }
         val session = env.createSession(
@@ -215,14 +258,15 @@ object JaEngine {
     ): OnnxTensor = OnnxTensor.createTensor(
         env, FloatBuffer.wrap(data), dims)
 
-    @Suppress("UNCHECKED_CAST")
     private fun floatOut(result: OrtSession.Result, index: Int): FloatArray {
-        val v = result[index].value
-        return when (v) {
-            is FloatArray -> v
-            is Array<*> -> flatten(v as Array<Any>)
-            else -> throw IllegalStateException("unexpected ORT output $v")
-        }
+        val tensor = result[index] as? OnnxTensor
+            ?: throw IllegalStateException(
+                "unexpected ORT output ${result[index]}")
+        val buf = tensor.floatBuffer
+            ?: throw IllegalStateException("ORT output is not float")
+        val out = FloatArray(buf.remaining())
+        buf.duplicate().get(out)
+        return out
     }
 
     private fun flatten(arr: Array<Any>): FloatArray {
@@ -238,19 +282,15 @@ object JaEngine {
         return FloatArray(out.size) { out[it] }
     }
 
-    @Suppress("UNCHECKED_CAST")
     private fun longOut(result: OrtSession.Result, index: Int): LongArray {
-        val v = result[index].value
-        val out = ArrayList<Long>()
-        fun walk(a: Any) {
-            when (a) {
-                is LongArray -> for (f in a) out.add(f)
-                is Array<*> -> for (e in a) if (e != null) walk(e)
-                is Long -> out.add(a)
-            }
-        }
-        walk(v as Any)
-        return LongArray(out.size) { out[it] }
+        val tensor = result[index] as? OnnxTensor
+            ?: throw IllegalStateException(
+                "unexpected ORT output ${result[index]}")
+        val buf = tensor.longBuffer
+            ?: throw IllegalStateException("ORT output is not int64")
+        val out = LongArray(buf.remaining())
+        buf.duplicate().get(out)
+        return out
     }
 
     // ------------------------------------------------------------ audio prep
@@ -460,6 +500,14 @@ object JaEngine {
      * MainActivity.japaneseToRomaji output. [ref24k] is the stored
      * reference WAV samples. Returns 32kHz samples.
      */
+    /** Append a line to filesDir/ja-engine.log for crash reports. */
+    fun log(context: Context, msg: String) {
+        try {
+            File(context.filesDir, "ja-engine.log").appendText(
+                "${java.util.Date()} $msg\n")
+        } catch (e: Exception) {}
+    }
+
     @Synchronized
     fun generate(
         context: Context,

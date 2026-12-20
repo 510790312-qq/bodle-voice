@@ -347,17 +347,23 @@ class FabIconView(context: Context) : View(context) {
                     RectF(13.4f, 6f, 16.6f, 18f), 1.6f, 1.6f, fill)
             }
             State.MIC -> {
-                // Capsule mic body.
-                canvas.drawRoundRect(
-                    RectF(9.4f, 3.6f, 14.6f, 13.4f), 2.6f, 2.6f, fill)
-                // Cradle arc.
-                stroke.strokeWidth = 1.9f
-                canvas.drawArc(
-                    RectF(6.2f, 7.6f, 17.8f, 17.6f),
-                    15f, 150f, false, stroke)
-                // Stem + base.
-                canvas.drawLine(12f, 17.2f, 12f, 20.2f, stroke)
-                canvas.drawLine(8.8f, 20.4f, 15.2f, 20.4f, stroke)
+                // Sparkles: one big four-point star + two small
+                // ones (generate = AI magic, replaces the mic).
+                fun star(cx: Float, cy: Float, r: Float) {
+                    val w = r * 0.22f
+                    val p = Path().apply {
+                        moveTo(cx, cy - r)
+                        quadTo(cx + w, cy - w, cx + r, cy)
+                        quadTo(cx + w, cy + w, cx, cy + r)
+                        quadTo(cx - w, cy + w, cx - r, cy)
+                        quadTo(cx - w, cy - w, cx, cy - r)
+                        close()
+                    }
+                    canvas.drawPath(p, fill)
+                }
+                star(10.6f, 12.6f, 6.4f)
+                star(17.6f, 6.4f, 3.0f)
+                star(18.4f, 15.8f, 2.2f)
             }
             State.BUSY -> {
                 stroke.strokeWidth = 2.1f

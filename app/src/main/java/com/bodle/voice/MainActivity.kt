@@ -3941,13 +3941,28 @@ class MainActivity : ComponentActivity() {
                     }
                     val tail = if (genDirty) {
                         "生成期间改过文案/设置，这是改之前的音频；" +
-                            "点🎙按新设置重新生成，播放/分享仍是这一条。"
+                            "点✨按新设置重新生成，播放/分享仍是这一条。"
                     } else "点 ▶ 播放，长按下载。"
                     setStatus("生成好了$emoTag（${effectNames[effect]}音效）：" +
                         "%.1f 秒音频，用了 %d 秒。$tail".format(seconds, took))
                 }
-            } catch (e: Exception) {
-                setStatus("生成失败：${e.message}\n可以换一段短一点的文字再试。")
+            } catch (e: Throwable) {
+                // UnsatisfiedLinkError / OutOfMemoryError are Errors,
+                // not Exceptions: catching only Exception let the
+                // Japanese engine crash the whole app. Surface the
+                // reason instead, and keep a log for diagnosis.
+                if (e is InterruptedException) throw e
+                JaEngine.log(this@MainActivity,
+                    "generation failed: ${e.javaClass.name}: ${e.message}")
+                val reason = when (e) {
+                    is UnsatisfiedLinkError ->
+                        "日语引擎加载失败（${e.message}）"
+                    is OutOfMemoryError ->
+                        "内存不足，关掉其他应用或换短一点的文案再试"
+                    else -> e.message ?: e.javaClass.simpleName
+                }
+                setStatus("生成失败：$reason\n可以换一段短一点的文字再试。")
+                toast("生成失败：$reason")
             } finally {
                 generating = false
                 generationBusy = false

@@ -97,6 +97,9 @@ curl -L --fail -o "$WORK/onnxruntime-android.aar" \
   https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.28.0/onnxruntime-android-1.28.0.aar
 unzip -o -j "$WORK/onnxruntime-android.aar" \
   'jni/arm64-v8a/libonnxruntime4j_jni.so' -d "$WORK"
+# JNI 1.28.0 needs VERS_1.28.0 but sherpa core exports VERS_1.28.2;
+# rewrite the version-need string (app also patches at load time).
+python3 -c "d=open('$WORK/libonnxruntime4j_jni.so','rb').read(); open('$WORK/libonnxruntime4j_jni.so','wb').write(d.replace(b'VERS_1.28.0', b'VERS_1.28.2'))"
 
 # Assemble pack + ja_manifest.json (models map + files hashes).
 python3 scripts/make-ja-model.py \
