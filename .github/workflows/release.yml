@@ -20,13 +20,23 @@ jobs:
           java-version: '17'
       - name: Fetch model and AAR
         run: bash scripts/fetch-assets.sh
+      - name: Ensure model-v1 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -lh app/src/full/assets/model/
+          if gh release view model-v1 >/dev/null 2>&1; then
+            echo "model-v1 release already exists, skipping"
+          else
+            gh release create model-v1 app/src/full/assets/model/encoder.int8.onnx app/src/full/assets/model/decoder.int8.onnx app/src/full/assets/model/vocoder.onnx --target main --title "Model v1" --notes "ZipVoice model files for the lite package, downloaded on first launch." --latest=false
+          fi
       - name: Decode signing keystore
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
           base64 -d signing/bodle-release.jks.enc.b64 > /tmp/bodle-release.jks.enc
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:KEYSTORE_PASSWORD -in /tmp/bodle-release.jks.enc -out /tmp/bodle-release.jks
-      - name: Build release APK
+      - name: Build release APKs
         env:
           KEYSTORE_PATH: /tmp/bodle-release.jks
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -35,7 +45,7 @@ jobs:
         run: |
           curl -sSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
           unzip -q /tmp/gradle.zip -d /tmp
-          /tmp/gradle-8.9/bin/gradle assembleRelease --no-daemon
+          /tmp/gradle-8.9/bin/gradle assembleFullRelease assembleLiteRelease --no-daemon
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -44,7 +54,9 @@ jobs:
           VERSION=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
           TAG="v$VERSION"
           APK_NAME="BodleVoice-$TAG.apk"
-          cp app/build/outputs/apk/release/app-release.apk "$APK_NAME"
+          LITE_APK_NAME="BodleVoice-$TAG-lite.apk"
+          cp app/build/outputs/apk/full/release/app-full-release.apk "$APK_NAME"
+          cp app/build/outputs/apk/lite/release/app-lite-release.apk "$LITE_APK_NAME"
           cat > /tmp/release-notes.md <<EOF
           ## Bodle 配音 $TAG
 
@@ -67,15 +79,15 @@ jobs:
           - 快速 / 高质量两种生成模式，可调语速
 
           ### 安装
-          - 下载下方 $APK_NAME
+          - 下载下方 $APK_NAME（完整包）或 $LITE_APK_NAME（瘦身包）
           - 需要 Android 8.0 或更高版本，arm64-v8a 设备
           - 安装时允许「安装未知应用」
-          - APK 约 195 MB
+          - 完整包约197MB，瘦身包约21MB首次启动联网下载模型
           - 注意：v1.3 起使用固定签名；若已安装 v1.1/v1.2，需先卸载旧版再装 v1.3，之后新版可直接覆盖更新
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK_NAME" --clobber
+            gh release upload "$TAG" "$APK_NAME" "$LITE_APK_NAME" --clobber
             gh release edit "$TAG" --title "Bodle 配音 $TAG" --notes-file /tmp/release-notes.md --draft=false --prerelease=false
           else
-            gh release create "$TAG" "$APK_NAME" --target main --title "Bodle 配音 $TAG" --notes-file /tmp/release-notes.md
+            gh release create "$TAG" "$APK_NAME" "$LITE_APK_NAME" --target main --title "Bodle 配音 $TAG" --notes-file /tmp/release-notes.md
           fi
