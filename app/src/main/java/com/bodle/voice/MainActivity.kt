@@ -105,13 +105,26 @@ class MainActivity : ComponentActivity() {
     private val referenceCache = mutableMapOf<String, FloatArray>()
     private var lastFile: File? = null
     private var player: MediaPlayer? = null
+    // Explicit player state: which file is loaded and whether it is
+    // paused mid-play. Guessing from MediaPlayer state was the
+    // "生成后播放不了" bug: after onGenerate stopped the old player,
+    // onPlay tried to resume that stopped player (holding the old,
+    // since-overwritten last.mp3) instead of loading the new take.
+    private var playerFilePath: String? = null
+    private var playerPaused = false
     private var generating = false
+    // Script the current lastFile was actually generated from; the
+    // saved/shared MP3 name comes from this, not the (possibly since
+    // edited) input box, so name and content always match.
+    private var generatedScript: String? = null
+    @Volatile private var cancelModelDownload = false
+    @Volatile private var downloadingModel = false
 
     private lateinit var input: EditText
     private lateinit var status: TextView
     private lateinit var progress: ProgressBar
     private lateinit var playBtn: Button
-    private lateinit var shareIconBtn: Button
+    private lateinit var shareIconBtn: ShareIconView
     private lateinit var checkUpdateBtn: TextView
     private val navState = mutableIntStateOf(0)
     // Dock appearance as Compose state so the transparency slider and the
@@ -197,6 +210,9 @@ class MainActivity : ComponentActivity() {
         effectPreset = p.getInt("effect_preset", 0).coerceIn(0, 4)
         if (savedInstanceState != null) {
             restoredInput = savedInstanceState.getString("input")
+            autoScriptText = savedInstanceState.getString("auto_script")
+            generatedScript = savedInstanceState.getString("generated_script")
+            fabPlayReady = savedInstanceState.getBoolean("fab_play_ready", false)
             restoredStatus = savedInstanceState.getString("status")
             restoredLastFile = savedInstanceState.getString("last_file")
             selectedVoiceIndex = savedInstanceState.getInt("voice", selectedVoiceIndex)
@@ -211,10 +227,17 @@ class MainActivity : ComponentActivity() {
             if (p.getBoolean("script_reset_to_voice", false)) {
                 p.edit().remove("script_reset_to_voice").apply()
                 restoredInput = null
+                autoScriptText = null
+                // Newly selected voice (added / previous deleted): its
+                // saved speed applies, not the previous voice's slider.
+                restoredSpeed = null
+                speed = 1.0f
             }
         }
         buildUi()
-        if (restoredStatus == null) {
+        if (generationBusy) {
+            setStatus("上一条还在后台生成/下载模型，好了之后再点生成。")
+        } else if (restoredStatus == null) {
             setStatus("输入文字，点「生成配音」就行。第一次生成要先加载模型，稍等一下。")
         }
         if (autoCheckUpdate) checkForUpdates(manual = false)
@@ -228,6 +251,9 @@ class MainActivity : ComponentActivity() {
         if (generating) outState.putString("status", "生成已中断，请重新生成。")
         else if (::status.isInitialized) outState.putString("status", status.text.toString())
         outState.putString("last_file", lastFile?.absolutePath)
+        outState.putString("auto_script", autoScriptText)
+        outState.putString("generated_script", generatedScript)
+        outState.putBoolean("fab_play_ready", fabPlayReady)
         outState.putInt("voice", selectedVoiceIndex)
         outState.putInt("steps", qualitySteps)
         outState.putFloat("speed", speed)
@@ -245,7 +271,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        player?.release()
+        releasePlayer()
         executor.shutdownNow()
         updateExecutor.shutdownNow()
         super.onDestroy()
@@ -492,6 +518,7 @@ class MainActivity : ComponentActivity() {
         val name = currentVoiceName()
         val saved = savedSpeedFor(name)
         label.text = when {
+            name.isEmpty() -> "还没有音色"
             saved == null -> "未保存（$name）"
             kotlin.math.abs(saved - speed) > 0.001f ->
                 "已保存 ${formatSpeed(saved)}，当前 ${formatSpeed(speed)} 未保存"
@@ -514,6 +541,8 @@ class MainActivity : ComponentActivity() {
     /** Pinned voice cards first; voiceCards indices (allVoices order) unchanged. */
     private fun reorderVoiceCards() {
         val container = voiceCardsContainer ?: return
+        // Empty state: the container holds the guidance label, not cards.
+        if (voiceCards.isEmpty()) return
         val pinned = pinnedNames()
         val voices = allVoices()
         val ordered = voiceCards.withIndex()
@@ -587,7 +616,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun selectVoice(index: Int) {
-        if (index != selectedVoiceIndex) resetFabToGenerate()
+        if (index == selectedVoiceIndex) return
+        resetFabToGenerate()
         selectedVoiceIndex = index
         // Script follows the voice's recognised reference text unless
         // the user has edited it themselves.
@@ -667,7 +697,10 @@ class MainActivity : ComponentActivity() {
             val initialText = restoredInput
                 ?: voiceText?.ifEmpty { null }
                 ?: "[平静]你好。这是我生成的声音。"
-            autoScriptText = initialText
+            // Restored text may be the user's manual script: only mark
+            // it auto when it came from the voice/default, or when the
+            // saved auto text says so (restored in onCreate).
+            if (restoredInput == null) autoScriptText = initialText
             setText(initialText)
             setSelection(text.length)
             minLines = 5
@@ -783,31 +816,33 @@ class MainActivity : ComponentActivity() {
             setPadding(dp(20), 0, dp(20), 0)
             setOnClickListener {
                 val name = currentVoiceName()
+                if (name.isEmpty()) {
+                    toast("还没有音色，先去音色页克隆一个")
+                    return@setOnClickListener
+                }
                 prefs().edit().putFloat("voice_speed_$name", speed).apply()
                 refreshSavedSpeedLabel()
                 toast("已保存「$name」语速 ${formatSpeed(speed)}，下次选它自动用这个语速")
             }
         }, LinearLayout.LayoutParams(-2, dp(46)))
-        // Share as an icon button right after 保存语速.
-        shareIconBtn = Button(this).apply {
-            text = "⤴"
-            textSize = 20f
-            setTextColor(accentColor())
+        savedSpeedLabel = label("", 13f, color = subColor()).apply {
+            setPadding(dp(14), 0, 0, 0)
+        }
+        saveSpeedRow.addView(savedSpeedLabel, LinearLayout.LayoutParams(0, -2, 1f))
+        // Share icon at the far right of the row, after 保存语速 and
+        // its label. Drawn vector (box + up arrow) — the old ⤴ glyph
+        // rendered inconsistently / unclearly across fonts.
+        shareIconBtn = ShareIconView(this).apply {
+            accent = accentColor()
             background = rounded(innerColor(), 22, strokeColor())
-            stateListAnimator = null
             contentDescription = "分享配音"
-            isEnabled = restoredLastFile != null
+            isEnabled = restoredLastFile?.let { File(it).exists() } == true
             alpha = if (isEnabled) 1f else 0.45f
-            setPadding(0, 0, 0, 0)
             setOnClickListener { onSave(shareAfter = true) }
         }
         saveSpeedRow.addView(shareIconBtn, LinearLayout.LayoutParams(dp(46), dp(46)).apply {
             leftMargin = dp(10)
         })
-        savedSpeedLabel = label("", 13f, color = subColor()).apply {
-            setPadding(dp(14), 0, 0, 0)
-        }
-        saveSpeedRow.addView(savedSpeedLabel, LinearLayout.LayoutParams(0, -2, 1f))
         optionCard.addView(saveSpeedRow)
         optionCard.addView(label("音效", 16f, bold = true).apply {
             setPadding(0, dp(16), 0, 0)
@@ -845,7 +880,7 @@ class MainActivity : ComponentActivity() {
             setTextColor(textColor())
             background = rounded(if (darkMode) Color.parseColor("#26262B") else Color.parseColor("#EFF4FC"), 22, strokeColor())
             stateListAnimator = null
-            isEnabled = restoredLastFile != null
+            isEnabled = restoredLastFile?.let { File(it).exists() } == true
             alpha = if (isEnabled) 1f else 0.45f
             setOnClickListener { onClick() }
         }
@@ -953,6 +988,8 @@ class MainActivity : ComponentActivity() {
                     10, accentColor())
                 setPadding(dp(8), dp(3), dp(8), dp(3))
                 isClickable = true
+                isLongClickable = true
+                setOnLongClickListener { openVoiceDouyin(voice); true }
                 contentDescription = "修改音色情绪"
                 setOnClickListener {
                     showEmotionPicker(
@@ -986,6 +1023,8 @@ class MainActivity : ComponentActivity() {
             voiceCard.addView(label(if (isFav) "★" else "☆", 18f,
                 color = if (isFav) Color.parseColor("#FFC24B") else subColor()).apply {
                 setPadding(dp(8), dp(6), dp(2), dp(6))
+                isLongClickable = true
+                setOnLongClickListener { openVoiceDouyin(voice); true }
                 setOnClickListener { toggleFavorite(voice) }
             })
             val isPinned = voice.name in pinnedNames()
@@ -993,6 +1032,8 @@ class MainActivity : ComponentActivity() {
                 pinned = isPinned
                 accent = accentColor()
                 outline = subColor()
+                isLongClickable = true
+                setOnLongClickListener { openVoiceDouyin(voice); true }
                 setOnClickListener { togglePinned(voice.name, this) }
             }, LinearLayout.LayoutParams(dp(32), dp(32)).apply {
                 leftMargin = dp(4); rightMargin = dp(0)
@@ -1003,6 +1044,8 @@ class MainActivity : ComponentActivity() {
                     gravity = Gravity.CENTER
                     setPadding(dp(8), dp(6), dp(2), dp(6))
                     contentDescription = "删除音色"
+                    isLongClickable = true
+                    setOnLongClickListener { openVoiceDouyin(voice); true }
                     setOnClickListener { deleteCustomVoice(voice) }
                 })
             }
@@ -1335,7 +1378,7 @@ class MainActivity : ComponentActivity() {
         // 配音页左下角悬浮按钮（Dock 上方）：🎙 生成，生成成功后
         // 变 ▶ 播放（长按下载 MP3）；文案/音色/语速变化后恢复 🎙。
         generateFab = Button(this).apply {
-            setText("🎙")
+            setText(if (fabPlayReady && lastFile?.exists() == true) "▶" else "🎙")
             textSize = 26f
             setTextColor(Color.WHITE)
             setShadowLayer(3f, 0f, 1f, Color.argb(90, 0, 0, 0))
@@ -1346,12 +1389,24 @@ class MainActivity : ComponentActivity() {
             elevation = dp(8).toFloat()
             contentDescription = "生成配音"
             setOnClickListener {
-                if (fabPlayReady) onPlay() else onGenerate()
+                when {
+                    generating && downloadingModel -> {
+                        cancelModelDownload = true
+                        toast("正在取消模型下载…")
+                    }
+                    generating -> toast("正在生成，稍等一下")
+                    fabPlayReady -> onPlay()
+                    else -> onGenerate()
+                }
             }
             isLongClickable = true
             setOnLongClickListener {
-                if (fabPlayReady) { onSave(shareAfter = false); true }
-                else false
+                if (fabPlayReady && !generating) {
+                    onSave(shareAfter = false)
+                } else if (!generating) {
+                    toast("生成好之后长按这里下载")
+                }
+                true
             }
         }
         root.addView(generateFab, FrameLayout.LayoutParams(dp(64), dp(64)).apply {
@@ -1453,7 +1508,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun checkForUpdates(manual: Boolean) {
-        if (checkingUpdate || downloadingUpdate) {
+        if (checkingUpdate || downloadingUpdate || updateBusy) {
             if (manual) toast("正在检查或下载更新，请稍等")
             return
         }
@@ -1732,7 +1787,10 @@ class MainActivity : ComponentActivity() {
         Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()
 
     private fun startUpdateDownload(update: UpdateInfo, sheet: UpdateSheet? = null) {
-        if (downloadingUpdate) return
+        if (downloadingUpdate || updateBusy) {
+            toast("正在下载更新，请稍等")
+            return
+        }
         if (!canInstallPackages()) {
             pendingUpdate = update
             waitingInstallPermission = true
@@ -1755,11 +1813,16 @@ class MainActivity : ComponentActivity() {
                     pendingUpdate = null
                     waitingInstallPermission = false
                 }
+                .setOnCancelListener {
+                    pendingUpdate = null
+                    waitingInstallPermission = false
+                }
                 .show()
             return
         }
 
         downloadingUpdate = true
+        updateBusy = true
         cancelUpdateDownload = false
         val activeSheet = sheet ?: createUpdateSheet(update).also { it.dialog.show() }
         activeSheet.dialog.setCancelable(false)
@@ -1769,8 +1832,16 @@ class MainActivity : ComponentActivity() {
         activeSheet.progressText.text = "正在下载 0%"
         activeSheet.laterBtn.visibility = View.GONE
         activeSheet.ignoreBtn.visibility = View.GONE
-        activeSheet.updateBtn.isEnabled = false
-        activeSheet.updateBtn.text = "◌ 下载中…"
+        // The update button becomes the cancel button while downloading
+        // (a slow-drip mirror could otherwise only be stopped by
+        // killing the app).
+        activeSheet.updateBtn.isEnabled = true
+        activeSheet.updateBtn.text = "取消下载"
+        activeSheet.updateBtn.setOnClickListener {
+            cancelUpdateDownload = true
+            activeSheet.updateBtn.isEnabled = false
+            activeSheet.updateBtn.text = "正在取消…"
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         updateExecutor.execute {
@@ -1791,8 +1862,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 runOnUiThread {
-                    activeSheet.dialog.dismiss()
-                    installApk(apk)
+                    if (!isFinishing && !isDestroyed) {
+                        activeSheet.dialog.dismiss()
+                        installApk(apk)
+                    }
                 }
             } catch (e: Exception) {
                 runOnUiThread {
@@ -1803,6 +1876,9 @@ class MainActivity : ComponentActivity() {
                     activeSheet.ignoreBtn.visibility = View.VISIBLE
                     activeSheet.updateBtn.isEnabled = true
                     activeSheet.updateBtn.text = "更新"
+                    activeSheet.updateBtn.setOnClickListener {
+                        startUpdateDownload(update, activeSheet)
+                    }
                     if (!cancelUpdateDownload) {
                         toast("更新下载失败：${e.message ?: "网络不可用"}，可重试")
                     } else {
@@ -1811,6 +1887,7 @@ class MainActivity : ComponentActivity() {
                 }
             } finally {
                 downloadingUpdate = false
+                updateBusy = false
                 runOnUiThread { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
             }
         }
@@ -2008,6 +2085,9 @@ class MainActivity : ComponentActivity() {
                         output.flush()
                     }
                 }
+                if (total > 0 && downloaded != total) {
+                    throw IllegalStateException("下载不完整，请重试")
+                }
                 report(downloaded, if (total > 0) total else downloaded)
                 return downloaded
             } finally {
@@ -2023,10 +2103,21 @@ class MainActivity : ComponentActivity() {
                 if (probe.responseCode == 206) {
                     val cr = probe.getHeaderField("Content-Range") ?: ""
                     val t = cr.substringAfterLast('/').toLongOrNull()
-                    if (t != null && t > 0) { total = t; rangeOk = true }
+                    // A total that disagrees with the known size means
+                    // a stale/wrong mirror file: do not splice chunks
+                    // from it; single-thread + size/SHA checks decide.
+                    if (t != null && t > 0 &&
+                        (expectedSize <= 0 || t == expectedSize)) {
+                        total = t; rangeOk = true
+                    }
+                    // Drain the 1-byte body so the connection closes
+                    // clean. ONLY for 206: a 200 here means Range was
+                    // ignored and the body is the whole file — reading
+                    // it would load ~200MB into memory and then
+                    // download it all over again single-threaded.
+                    try { probe.inputStream.use { it.readBytes() } }
+                    catch (e: Exception) {}
                 }
-                // Drain the 1-byte body so the connection closes clean.
-                try { probe.inputStream.use { it.readBytes() } } catch (e: Exception) {}
             } finally {
                 probe.disconnect()
             }
@@ -2051,6 +2142,20 @@ class MainActivity : ComponentActivity() {
                     if (conn.responseCode != 206) {
                         throw IllegalStateException(
                             "分片下载返回 ${conn.responseCode}")
+                    }
+                    // Mirror must return exactly the requested range;
+                    // a shifted 206 would splice a corrupt file that
+                    // only fails SHA at the very end. Mismatch throws
+                    // here and the whole download falls back to
+                    // single-thread instead.
+                    val cr = conn.getHeaderField("Content-Range") ?: ""
+                    val m = Regex("bytes (\\d+)-(\\d+)/(\\d+)")
+                        .find(cr)
+                    if (m == null ||
+                        m.groupValues[1].toLong() != start ||
+                        m.groupValues[2].toLong() != end ||
+                        m.groupValues[3].toLong() != total) {
+                        throw IllegalStateException("分片范围不一致")
                     }
                     RandomAccessFile(dest, "rw").use { raf ->
                         raf.seek(start)
@@ -2156,7 +2261,19 @@ class MainActivity : ComponentActivity() {
      * Runs on the generation thread; progress goes to the status.
      */
     private fun ensureModelDownloaded() {
-        if (bundledModel() || downloadedModelReady()) return
+        if (bundledModel()) return
+        if (downloadedModelReady()) {
+            // Size alone is not proof (same-size corruption would make
+            // every generation fail with no in-app recovery): verify
+            // SHA once per process, delete bad files, re-download.
+            if (modelVerified) return
+            var allOk = true
+            for ((name, _, sha) in MODEL_FILES) {
+                val f = File(modelDir(), name)
+                if (sha256(f) != sha) { f.delete(); allOk = false }
+            }
+            if (allOk) { modelVerified = true; return }
+        }
         val dir = modelDir().apply { mkdirs() }
         val mirror = prefs().getString("update_mirror", "")?.trim() ?: ""
         val total = MODEL_FILES.sumOf { it.second }
@@ -2168,14 +2285,20 @@ class MainActivity : ComponentActivity() {
             "下载后离线可用…")
         for ((name, size, sha) in MODEL_FILES) {
             val dest = File(dir, name)
-            if (dest.exists() && dest.length() == size) continue
+            if (dest.exists() && dest.length() == size &&
+                sha256(dest) == sha) continue
+            if (dest.exists()) dest.delete()
             val url = MODEL_BASE_URL + name
             val effective = if (mirror.isBlank()) url else mirror + url
             val part = File(dir, "$name.part")
             if (part.exists()) part.delete()
             val baseDone = done
+            downloadingModel = true
             try {
-                downloadFileMultiThread(effective, part, size) { d, _, speedBps ->
+                downloadFileMultiThread(
+                    effective, part, size,
+                    isCancelled = { cancelModelDownload },
+                ) { d, _, speedBps ->
                     val pct = ((baseDone + d) * 100 / total).toInt()
                         .coerceIn(0, 100)
                     setStatus("正在下载模型 $pct% · " +
@@ -2184,8 +2307,13 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: Exception) {
                 part.delete()
+                if (cancelModelDownload) {
+                    throw IllegalStateException("已取消模型下载")
+                }
                 throw IllegalStateException(
                     "模型下载失败：${e.message}，检查网络后重试")
+            } finally {
+                downloadingModel = false
             }
             done = baseDone + size
             if (part.length() != size || sha256(part) != sha) {
@@ -2198,6 +2326,7 @@ class MainActivity : ComponentActivity() {
                 part.copyTo(dest, overwrite = true); part.delete()
             }
         }
+        modelVerified = true
         setStatus("模型下载好了，正在加载…")
     }
 
@@ -2227,7 +2356,11 @@ class MainActivity : ComponentActivity() {
             val dir = modelDir().apply { mkdirs() }
             for (name in listOf("tokens.txt", "lexicon.txt")) {
                 val dest = File(dir, name)
-                if (!dest.exists()) {
+                val assetSize = try {
+                    assets.openFd("model/$name").use { it.length }
+                } catch (e: Exception) { -1L }
+                if (!dest.exists() ||
+                    (assetSize > 0 && dest.length() != assetSize)) {
                     assets.open("model/$name").use { input ->
                         dest.outputStream().use { input.copyTo(it) }
                     }
@@ -2293,9 +2426,16 @@ class MainActivity : ComponentActivity() {
                 // split very long sentence on commas
                 var part = ""
                 for (piece in Regex("(?<=[，,、])").split(s)) {
-                    if (part.length + piece.length > 90 && part.isNotEmpty()) {
-                        chunks.add(part); part = piece
-                    } else part += piece
+                    // A comma-less run can still be 200+ chars: hard
+                    // split it so the model never gets one huge chunk.
+                    val pieces = if (piece.length > 90) {
+                        piece.chunked(60)
+                    } else listOf(piece)
+                    for (pc in pieces) {
+                        if (part.length + pc.length > 90 && part.isNotEmpty()) {
+                            chunks.add(part); part = pc
+                        } else part += pc
+                    }
                 }
                 if (part.isNotEmpty()) chunks.add(part)
             } else if (current.length + s.length <= 70) {
@@ -2305,7 +2445,11 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (current.isNotEmpty()) chunks.add(current)
-        return chunks
+        // Pure-punctuation chunks ("。。。") would generate a noise
+        // segment; drop anything without a letter/digit.
+        return chunks.filter { chunk ->
+            chunk.any { it.isLetterOrDigit() }
+        }
     }
 
     // ---------------------------------------------------------- 情绪预设
@@ -2328,9 +2472,8 @@ class MainActivity : ComponentActivity() {
             1, 3 -> s.replace("。", "！").replace("!", "！")
                 .replace(Regex("！{2,}"), "！")
             // 愤怒： strongest triple-exclamation endings.
-            9 -> s.replace("。", "！！！")
+            9 -> s.replace("!", "！").replace("。", "！！！")
                 .replace(Regex("！+"), "！！！")
-                .replace("!", "！！！")
             // 兴奋 / 生气： stronger double-exclamation endings.
             2, 8 -> s.replace("。", "！！")
                 .replace(Regex("(?<!！)！(?!！)"), "！！")
@@ -2438,8 +2581,11 @@ class MainActivity : ComponentActivity() {
                 (-p0 + 3f * p1 - 3f * p2 + p3) * f3)
             var v = interp * gain
             // Soft clip so the extra gain cannot hard-clip.
-            if (v > 0.95f) v = 0.95f + (v - 0.95f) / (1f + (v - 0.95f) * 4f)
-            else if (v < -0.95f) v = -0.95f + (v + 0.95f) / (1f - (v + 0.95f) * 4f)
+            // Asymptote 1.0 (0.95 + d/(1+20d) -> 0.95+0.05): the old
+            // /4 form asymptoted at 1.20 and then hard-clipped at 1.0,
+            // so loud 愤怒/兴奋 peaks flat-topped audibly.
+            if (v > 0.95f) v = 0.95f + (v - 0.95f) / (1f + (v - 0.95f) * 20f)
+            else if (v < -0.95f) v = -0.95f + (v + 0.95f) / (1f - (v + 0.95f) * 20f)
             out[i] = v.coerceIn(-1f, 1f)
         }
         when (preset) {
@@ -2507,8 +2653,11 @@ class MainActivity : ComponentActivity() {
             }
             val breath = noiseLp * 3f * env * gate * noiseLevel * onset
             var v = lp + breath
-            if (v > 0.95f) v = 0.95f + (v - 0.95f) / (1f + (v - 0.95f) * 4f)
-            else if (v < -0.95f) v = -0.95f + (v + 0.95f) / (1f - (v + 0.95f) * 4f)
+            // Asymptote 1.0 (0.95 + d/(1+20d) -> 0.95+0.05): the old
+            // /4 form asymptoted at 1.20 and then hard-clipped at 1.0,
+            // so loud 愤怒/兴奋 peaks flat-topped audibly.
+            if (v > 0.95f) v = 0.95f + (v - 0.95f) / (1f + (v - 0.95f) * 20f)
+            else if (v < -0.95f) v = -0.95f + (v + 0.95f) / (1f - (v + 0.95f) * 20f)
             x[i] = v.coerceIn(-1f, 1f)
         }
     }
@@ -2518,10 +2667,13 @@ class MainActivity : ComponentActivity() {
      * so segment boundaries cannot click/pop when concatenated with
      * the silence gaps. Applied to every preset including 平静.
      */
-    private fun fadeSegmentEdges(x: FloatArray, sampleRate: Int) {
-        // 40ms fade-in: segment onsets (multi-emotion / comma chunks)
-        // carry a noise burst in the first ~50ms; 8ms was not enough.
-        val fadeIn = minOf((sampleRate * 0.040f).toInt(), x.size / 2)
+    private fun fadeSegmentEdges(
+        x: FloatArray, sampleRate: Int, fadeInMs: Float = 20f,
+    ) {
+        // 20ms fade-in: trimSegmentArtifacts already removes the
+        // onset burst; 40ms ate consonant heads （吞字头）, esp. with
+        // many emotion/comma segments.
+        val fadeIn = minOf((sampleRate * fadeInMs / 1000f).toInt(), x.size / 2)
         val fadeOut = minOf((sampleRate * 0.015f).toInt(), x.size / 2)
         for (i in 0 until fadeIn) {
             x[i] *= 0.5f - 0.5f * kotlin.math.cos(
@@ -2544,7 +2696,9 @@ class MainActivity : ComponentActivity() {
      * Chunks that start speaking immediately have no dip and are
      * untouched. Symmetric tail trim for the end-of-segment blip.
      */
-    private fun trimSegmentArtifacts(x: FloatArray, sampleRate: Int): FloatArray {
+    private fun trimSegmentArtifacts(
+        x: FloatArray, sampleRate: Int, skipHead: Boolean = false,
+    ): FloatArray {
         if (x.size < sampleRate / 2) return x
         val win = (sampleRate / 100).coerceAtLeast(1) // 10ms
         fun rms(from: Int): Float {
@@ -2556,31 +2710,57 @@ class MainActivity : ComponentActivity() {
         var start = 0
         val headWins = minOf(30, x.size / win)
         var priorMax = 0f
-        for (w in 0 until headWins) {
+        if (!skipHead) for (w in 0 until headWins) {
             val r = rms(w * win)
-            if (w > 0 && r < 0.012f && priorMax > 0.03f) {
+            // Only a SHORT initial burst (dip starts within ~90ms)
+            // is the artifact. Speech that starts immediately has a
+            // first syllable longer than that before any word gap;
+            // trimming there would delete the first word / first
+            // laugh. Standalone 哈哈/唉 skip head trim entirely.
+            if (w in 1..9 && r < 0.012f && priorMax > 0.03f) {
                 var j = w
                 while (j < headWins && rms(j * win) < 0.02f) j++
-                start = j * win
+                // Speech must actually resume inside the window;
+                // otherwise this was a short utterance + silence.
+                if (j < headWins) start = j * win
                 break
             }
             if (r > priorMax) priorMax = r
         }
         var end = x.size
-        val tailWins = minOf(30, x.size / win)
-        for (w in 1..tailWins) {
-            val idx = x.size - w * win
-            if (idx <= start + sampleRate / 5) break
-            if (rms(idx) < 0.012f) {
-                // Quiet dip near the end: artifact after it gets cut,
-                // but only if what follows is much weaker than speech.
-                var afterMax = 0f
-                var k = idx + win
-                while (k + win <= x.size) {
-                    afterMax = maxOf(afterMax, rms(k)); k += win
+        // Tail blip = short weak burst after a quiet dip, possibly
+        // followed by trailing silence (the old scan broke on that
+        // trailing silence and never trimmed; it could also cut a
+        // soft final syllable). Require: blip <=120ms, blip RMS
+        // <=0.05, and real speech (RMS>0.08) before the dip.
+        run {
+            val totalWins = x.size / win
+            var lastActive = -1
+            for (w in totalWins - 1 downTo maxOf(0, totalWins - 60)) {
+                if (rms(w * win) >= 0.012f) { lastActive = w; break }
+            }
+            if (lastActive > 0) {
+                var dip = -1
+                var w = lastActive
+                while (w > maxOf(0, lastActive - 15)) {
+                    if (rms(w * win) < 0.012f) { dip = w; break }
+                    w--
                 }
-                if (afterMax in 0.012f..0.08f) end = idx
-                break
+                if (dip > 0 && lastActive - dip <= 12) {
+                    var blipMax = 0f
+                    for (k in dip + 1..lastActive) {
+                        blipMax = maxOf(blipMax, rms(k * win))
+                    }
+                    var speechMax = 0f
+                    for (k in maxOf(0, dip - 30) until dip) {
+                        speechMax = maxOf(speechMax, rms(k * win))
+                    }
+                    val cut = dip * win
+                    if (blipMax in 0.012f..0.05f && speechMax > 0.08f &&
+                        cut > start + sampleRate / 5) {
+                        end = cut
+                    }
+                }
             }
         }
         if (start == 0 && end == x.size) return x
@@ -2637,8 +2817,11 @@ class MainActivity : ComponentActivity() {
                 wet = 0.20f + rnd.nextFloat() * 0.15f
                 damp = 0.30f + rnd.nextFloat() * 0.30f
                 predelayMs = 10f + rnd.nextFloat() * 30f
-                tailSec = 1.2f
-                ambientLevel = 0.004f + rnd.nextFloat() * 0.006f
+                tailSec = 1.6f
+                // ~1/3 of the first cut: at 0.004-0.010 (x8 in the
+                // mix) the bed measured -48..-40dBFS and was naked
+                // in pauses, rivalling 偷摸/低语 voice level.
+                ambientLevel = 0.0013f + rnd.nextFloat() * 0.002f
             }
         }
         val tail = (sampleRate * tailSec).toInt()
@@ -2699,6 +2882,13 @@ class MainActivity : ComponentActivity() {
             }
             out[i] = dry * (1f - wet * 0.5f) + v * wet + echo + ambient
         }
+        // Fade the last 300ms so reverb/ambient tail does not stop
+        // dead (audible as a cut-off rumble in 酒吧）.
+        val fadeTail = minOf((sampleRate * 0.3f).toInt(), n)
+        for (i in 0 until fadeTail) {
+            val idx = n - fadeTail + i
+            out[idx] *= 1f - i.toFloat() / fadeTail
+        }
         // Peak guard: scale down only, never up.
         var peak = 0f
         for (v in out) {
@@ -2736,7 +2926,9 @@ class MainActivity : ComponentActivity() {
             val scale = 0.92f / peak
             for (i in x.indices) x[i] *= scale
         }
-        fadeSegmentEdges(x, sampleRate)
+        // Whole-file fades are just anti-click (8ms); the first
+        // segment already had its own fade-in.
+        fadeSegmentEdges(x, sampleRate, fadeInMs = 8f)
     }
 
     /** Insert [name] at the cursor in the 文案 input, replacing any
@@ -2876,7 +3068,8 @@ class MainActivity : ComponentActivity() {
                 jobs.add(GenJob.Pause)
             } else if (value == "叹息") {
                 val next = tokens.getOrNull(i + 1)
-                if (next != null && !next.first && next.second.isNotBlank()) {
+                if (next != null && !next.first &&
+                    next.second.any { it.isLetterOrDigit() }) {
                     current = 12 // sigh emotion for the following text
                 } else {
                     // Standalone sigh; emotionText sees 唉 already and
@@ -2887,7 +3080,8 @@ class MainActivity : ComponentActivity() {
                 }
             } else if (value == "笑声") {
                 val next = tokens.getOrNull(i + 1)
-                if (next != null && !next.first && next.second.isNotBlank()) {
+                if (next != null && !next.first &&
+                    next.second.any { it.isLetterOrDigit() }) {
                     current = 3 // laugh emotion for the following text
                 } else {
                     // Standalone laugh; hasLaughter=true stops emotionText
@@ -2908,10 +3102,15 @@ class MainActivity : ComponentActivity() {
         return jobs
     }
 
+    // Set when script/voice/speed/mode/effect changes while a
+    // generation is running: the finished audio no longer matches
+    // the UI, so it must not turn the FAB into ▶.
+    @Volatile private var genDirty = false
+
     private fun resetFabToGenerate() {
-        if (generating) return
-        if (fabPlayReady && player?.isPlaying == true) {
-            try { player?.pause() } catch (e: Exception) {}
+        if (generating) { genDirty = true; return }
+        if (player?.isPlaying == true) {
+            try { player?.pause(); playerPaused = true } catch (e: Exception) {}
             if (::playBtn.isInitialized) playBtn.text = "▶ 播放"
         }
         fabPlayReady = false
@@ -2950,6 +3149,10 @@ class MainActivity : ComponentActivity() {
 
     private fun onGenerate() {
         if (generating) return
+        if (generationBusy) {
+            toast("上一条还在生成（或模型下载中），稍等一下")
+            return
+        }
         val text = input.text.toString().trim()
         if (text.isEmpty()) {
             toast("先输入要配音的文字")
@@ -2979,11 +3182,23 @@ class MainActivity : ComponentActivity() {
         }
 
         generating = true
+        generationBusy = true
+        genDirty = false
+        cancelModelDownload = false
         fabPlayReady = false
-        generateFab?.apply { isEnabled = false; setAlpha(0.6f); setText("◌") }
+        // Keep the FAB tappable so a model download can be cancelled;
+        // play/share are disabled so they cannot grab the half-written
+        // last.mp3 or queue behind this generation with a stale name.
+        generateFab?.apply { isEnabled = true; setAlpha(0.6f); setText("◌") }
+        if (::playBtn.isInitialized) { playBtn.isEnabled = false; playBtn.alpha = 0.45f }
+        if (::shareIconBtn.isInitialized) {
+            shareIconBtn.isEnabled = false; shareIconBtn.alpha = 0.45f
+        }
         progress.visibility = View.VISIBLE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        player?.stop()
+        // Release (not stop) so no stale player survives into the
+        // next play tap holding the previous take's file.
+        releasePlayer()
 
         executor.execute {
             val started = System.currentTimeMillis()
@@ -2994,16 +3209,19 @@ class MainActivity : ComponentActivity() {
                 val all = ArrayList<Float>()
                 var sampleRate = engine.sampleRate()
                 var speechIndex = 0
+                var afterPause = false
                 for (job in jobs) {
                     when (job) {
                         is GenJob.Pause -> {
-                            // [停顿]: ~0.6s silence, on top of the 0.25s
-                            // sentence pause added before the next chunk.
+                            // [停顿]: ~0.6s silence total (the usual
+                            // 0.25s chunk gap is skipped after it, so
+                            // it does not silently become 0.85s).
                             if (all.isNotEmpty()) {
                                 repeat((sampleRate * 0.6f).toInt()) {
                                     all.add(0f)
                                 }
                             }
+                            afterPause = true
                         }
                         is GenJob.Speech -> {
                             speechIndex++
@@ -3029,14 +3247,18 @@ class MainActivity : ComponentActivity() {
                                     hasLaughter = job.hasLaughter,
                                 ), gen)
                             sampleRate = audio.sampleRate
-                            if (all.isNotEmpty()) {
+                            if (all.isNotEmpty() && !afterPause) {
                                 repeat(sampleRate / 4) { all.add(0f) }
                             }
+                            afterPause = false
                             // DSP per segment so mixed emotions each get
                             // their own pitch/gain/whisper treatment;
                             // edge fades stop boundary clicks.
                             val segment = applyEmotionAudio(
-                                trimSegmentArtifacts(audio.samples, sampleRate),
+                                trimSegmentArtifacts(
+                                    audio.samples, sampleRate,
+                                    skipHead = job.text.trim() in
+                                        listOf("哈哈", "唉…", "唉")),
                                 job.emotion)
                             fadeSegmentEdges(segment, sampleRate)
                             for (s in segment) all.add(s)
@@ -3050,15 +3272,40 @@ class MainActivity : ComponentActivity() {
                     FloatArray(all.size) { all[it] }, sampleRate, effect)
                 polishAudio(samples, sampleRate)
                 setStatus("配音生成好了，正在转成 MP3…")
-                val outFile = File(cacheDir, "last.mp3")
+                // Unique file per generation: overwriting last.mp3 in
+                // place left any existing player / MediaPlayer cache
+                // pointing at a truncated-then-rewritten file, which
+                // played as silence. Old take is deleted after.
+                val outFile = File(cacheDir,
+                    "last-${System.currentTimeMillis()}.mp3")
                 Mp3Encoder.encode(samples, sampleRate, outFile)
+                if (outFile.length() < 1024) {
+                    throw IllegalStateException(
+                        "生成的音频文件异常（${outFile.length()} 字节），重新生成一下")
+                }
+                val previous = lastFile
                 lastFile = outFile
+                if (previous != null && previous != outFile &&
+                    previous.parentFile == cacheDir) {
+                    try { previous.delete() } catch (e: Exception) {}
+                }
+                generatedScript = text
                 val seconds = samples.size.toFloat() / sampleRate
                 val took = (System.currentTimeMillis() - started) / 1000
                 runOnUiThread {
                     playBtn.isEnabled = true; playBtn.alpha = 1f
                     shareIconBtn.isEnabled = true; shareIconBtn.alpha = 1f
-                    setFabPlayReady()
+                    // Edited/switched during generation: this audio is
+                    // the old script/settings. Keep 🎙 so the next tap
+                    // regenerates; play/share still work on this take
+                    // (named from generatedScript, so no mismatch).
+                    if (genDirty) {
+                        fabPlayReady = false
+                        generateFab?.apply {
+                            setText("🎙"); isEnabled = true; setAlpha(1f)
+                            contentDescription = "生成配音"
+                        }
+                    } else setFabPlayReady()
                     val usedEmotions = speechJobs.map { it.emotion }.distinct()
                     val emoTag = when {
                         usedEmotions.size > 1 -> "（多情绪）"
@@ -3066,14 +3313,36 @@ class MainActivity : ComponentActivity() {
                             "（${emotionNames[usedEmotions[0]]}）"
                         else -> ""
                     }
-                    setStatus("生成好了$emoTag（${effectNames[effect]}音效）：%.1f 秒音频，用了 %d 秒。点 ▶ 播放，长按下载。".format(seconds, took))
+                    val tail = if (genDirty) {
+                        "生成期间改过文案/设置，这是改之前的音频；" +
+                            "点🎙按新设置重新生成，播放/分享仍是这一条。"
+                    } else "点 ▶ 播放，长按下载。"
+                    setStatus("生成好了$emoTag（${effectNames[effect]}音效）：" +
+                        "%.1f 秒音频，用了 %d 秒。$tail".format(seconds, took))
                 }
             } catch (e: Exception) {
                 setStatus("生成失败：${e.message}\n可以换一段短一点的文字再试。")
             } finally {
                 generating = false
+                generationBusy = false
                 runOnUiThread {
-                    if (!fabPlayReady) resetFabToGenerate()
+                    if (!fabPlayReady) {
+                        // Direct restore (resetFabToGenerate would see
+                        // generating=false now, but keep it explicit).
+                        generateFab?.apply {
+                            setText("🎙"); isEnabled = true; setAlpha(1f)
+                            contentDescription = "生成配音"
+                        }
+                    }
+                    val hasFile = lastFile?.exists() == true
+                    if (::playBtn.isInitialized) {
+                        playBtn.isEnabled = hasFile
+                        playBtn.alpha = if (hasFile) 1f else 0.45f
+                    }
+                    if (::shareIconBtn.isInitialized) {
+                        shareIconBtn.isEnabled = hasFile
+                        shareIconBtn.alpha = if (hasFile) 1f else 0.45f
+                    }
                     progress.visibility = View.GONE
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
@@ -3083,41 +3352,88 @@ class MainActivity : ComponentActivity() {
 
     // ------------------------------------------------------------- play
 
+    private fun releasePlayer() {
+        try { player?.release() } catch (e: Exception) {}
+        player = null
+        playerFilePath = null
+        playerPaused = false
+    }
+
     private fun onPlay() {
-        val file = lastFile ?: return
+        if (generating) { toast("正在生成，稍等一下"); return }
+        val file = lastFile
+        if (file == null || !file.exists() || file.length() == 0L) {
+            toast("还没有可播放的音频，先生成一条")
+            return
+        }
         try {
-            if (player?.isPlaying == true) {
-                player?.pause()
+            val current = player
+            if (current != null && playerFilePath == file.absolutePath) {
+                if (current.isPlaying) {
+                    current.pause()
+                    playerPaused = true
+                    syncPlayIcons(false)
+                    return
+                }
+                if (playerPaused) {
+                    current.start()
+                    playerPaused = false
+                    syncPlayIcons(true)
+                    return
+                }
+                // Completed / stopped / errored: fall through and
+                // load the file fresh rather than start() on a
+                // player in an unknown state.
+            }
+            releasePlayer()
+            val fresh = MediaPlayer()
+            player = fresh
+            playerFilePath = file.absolutePath
+            playerPaused = false
+            fresh.setAudioAttributes(
+                android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(
+                        android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build())
+            fresh.setDataSource(file.absolutePath)
+            fresh.setOnCompletionListener {
+                playerPaused = false
+                syncPlayIcons(false)
+            }
+            fresh.setOnErrorListener { _, what, extra ->
+                toast("播放失败（错误 $what/$extra），重新生成一下")
+                releasePlayer()
+                syncPlayIcons(false)
+                true
+            }
+            fresh.prepare()
+            if (fresh.duration <= 0) {
+                toast("音频文件读不出来（${file.length()} 字节），重新生成一下")
+                releasePlayer()
                 syncPlayIcons(false)
                 return
             }
-            // Resume a paused player instead of restarting, when the
-            // loaded file is still the latest generation.
-            val existing = player
-            if (existing != null && fabPlayReady) {
-                try {
-                    existing.start()
-                    syncPlayIcons(true)
-                    return
-                } catch (e: Exception) { /* fall through, recreate */ }
-            }
-            player?.release()
-            player = MediaPlayer().apply {
-                setDataSource(file.absolutePath)
-                setOnCompletionListener { syncPlayIcons(false) }
-                prepare()
-                start()
+            fresh.start()
+            if (!fresh.isPlaying) {
+                toast("播放没启动起来，再点一次")
+                syncPlayIcons(false)
+                return
             }
             syncPlayIcons(true)
         } catch (e: Exception) {
-            toast("播放失败：${e.message}")
+            toast("播放失败：${e.message ?: e.javaClass.simpleName}")
+            releasePlayer()
+            syncPlayIcons(false)
         }
     }
 
     // ------------------------------------------------------ save / share
 
     private fun onSave(shareAfter: Boolean) {
+        if (generating) { toast("正在生成，稍等一下"); return }
         val file = lastFile ?: return
+        if (!file.exists()) { toast("音频文件不在了，重新生成一下"); return }
         if (Build.VERSION.SDK_INT < 29 &&
             checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
             PackageManager.PERMISSION_GRANTED
@@ -3150,7 +3466,8 @@ class MainActivity : ComponentActivity() {
     /** Saved/shared MP3 name comes from the script itself: emotion tags
      *  stripped, illegal filename characters removed, ~40 chars max. */
     private fun scriptFileName(): String {
-        val raw = if (::input.isInitialized) input.text.toString() else ""
+        val raw = generatedScript
+            ?: if (::input.isInitialized) input.text.toString() else ""
         val cleaned = raw
             .replace(Regex("\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|悲伤|生气|愤怒|偷摸|低语|叹息|休息|重点|停顿)]"), "")
             .replace(Regex("[/\\\\:*?\"<>|\\r\\n\\t]"), " ")
@@ -3198,11 +3515,17 @@ class MainActivity : ComponentActivity() {
     private var voiceStatus: TextView? = null
     private var douyinBusy = false
 
-    /** Long-press on a voice card: jump to its Douyin video/author. */
+    /** Long-press on a voice card: jump to its Douyin video/author.
+     *  Voices extracted before douyin_url was stored have no link:
+     *  backfill from parse history by author/title match, and if
+     *  that fails offer pasting the link once (saved on the voice). */
     private fun openVoiceDouyin(voice: Voice) {
-        val url = voice.douyinUrl.trim()
+        var url = voice.douyinUrl.trim()
         if (url.isEmpty()) {
-            toast("这个音色没有对应抖音")
+            url = backfillDouyinUrl(voice)
+        }
+        if (url.isEmpty()) {
+            showPasteDouyinSheet(voice)
             return
         }
         // Prefer the Douyin app, fall back to the browser.
@@ -3217,6 +3540,131 @@ class MainActivity : ComponentActivity() {
         } catch (e: Exception) {
             toast("打不开抖音链接：${e.message}")
         }
+    }
+
+    /** Match a link-less voice against parse history (author name ==
+     *  voice name, or voice name inside the video title) and persist
+     *  the found link onto the voice. Returns "" when no match. */
+    private fun backfillDouyinUrl(voice: Voice): String {
+        try {
+            val hist = org.json.JSONArray(
+                prefs().getString("parse_history", "[]"))
+            for (i in 0 until hist.length()) {
+                val o = hist.optJSONObject(i) ?: continue
+                val author = o.optString("author").trim()
+                val title = o.optString("title")
+                val match = (author.isNotEmpty() && author == voice.name.trim()) ||
+                    (voice.name.isNotBlank() && title.contains(voice.name.trim()))
+                if (!match) continue
+                val url = listOf(
+                    o.optString("author_url"), o.optString("page_url"),
+                    o.optString("share_url"),
+                    extractUrl(o.optString("link")),
+                ).firstOrNull { it.isNotBlank() } ?: continue
+                saveDouyinUrlForVoice(voice, url)
+                return url
+            }
+        } catch (e: Exception) { /* ignore */ }
+        return ""
+    }
+
+    private fun extractUrl(text: String): String =
+        Regex("""https?://[^\s，。；、]+""").find(text)?.value
+            ?.trimEnd('/', ' ', '。') ?: ""
+
+    private fun saveDouyinUrlForVoice(voice: Voice, url: String) {
+        try {
+            val arr = org.json.JSONArray(
+                prefs().getString("custom_voices", "[]"))
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (o.optString("path") == voice.assetPath) {
+                    o.put("douyin_url", url)
+                }
+            }
+            prefs().edit().putString("custom_voices", arr.toString()).apply()
+        } catch (e: Exception) { /* ignore */ }
+    }
+
+    /** No link known for this voice: let the user paste its Douyin
+     *  link once; it is saved and long-press jumps there after. */
+    private fun showPasteDouyinSheet(voice: Voice) {
+        val green = accentColor()
+        val sheetBg = if (darkMode) Color.parseColor("#101013") else Color.WHITE
+        val input = EditText(this).apply {
+            hint = "粘贴抖音分享链接"
+            textSize = 15f
+            setTextColor(textColor())
+            setHintTextColor(subColor())
+            background = rounded(innerColor(), 28, strokeColor())
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            // Pre-fill from clipboard when it holds a link.
+            try {
+                val cm = getSystemService(
+                    android.content.Context.CLIPBOARD_SERVICE)
+                    as android.content.ClipboardManager
+                val clip = cm.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
+                val url = extractUrl(clip)
+                if (url.isNotEmpty()) setText(clip)
+            } catch (e: Exception) { /* ignore */ }
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(sheetBg, 28, strokeColor())
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+        }
+        content.addView(label("这个音色没有对应抖音", 20f, bold = true))
+        content.addView(label(
+            "「${voice.name}」提取时没存上链接。粘贴它的抖音分享链接保存后，" +
+                "以后长按音色就能跳转。",
+            14f, color = subColor()).apply { setPadding(0, dp(8), 0, 0) })
+        content.addView(input, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(16)
+        })
+        lateinit var dialog: android.app.Dialog
+        content.addView(Button(this).apply {
+            text = "保存链接"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(onAccentColor())
+            background = rounded(green, 28)
+            stateListAnimator = null
+            setOnClickListener {
+                val url = extractUrl(input.text.toString())
+                if (url.isEmpty()) {
+                    toast("没找到链接，粘贴抖音分享链接再保存")
+                    return@setOnClickListener
+                }
+                saveDouyinUrlForVoice(voice, url)
+                dialog.dismiss()
+                toast("已保存，长按「${voice.name}」跳转抖音")
+                recreate()
+            }
+        }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(18) })
+        content.addView(Button(this).apply {
+            text = "取消"
+            textSize = 16f
+            setTextColor(textColor())
+            background = rounded(
+                if (darkMode) Color.parseColor("#232327")
+                else Color.parseColor("#EFF0F4"), 28, strokeColor())
+            stateListAnimator = null
+            setOnClickListener { dialog.dismiss() }
+        }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(12) })
+        dialog = android.app.Dialog(this).apply {
+            setContentView(content)
+            window?.apply {
+                setBackgroundDrawable(
+                    android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                setGravity(Gravity.BOTTOM)
+                setLayout(
+                    (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                    WindowManager.LayoutParams.WRAP_CONTENT)
+                attributes = attributes.apply { y = dp(18) }
+                setDimAmount(0.72f)
+            }
+        }
+        dialog.show()
     }
 
     private fun allVoices(): List<Voice> {
@@ -3245,6 +3693,9 @@ class MainActivity : ComponentActivity() {
             kept.put(org.json.JSONObject().apply {
                 put("title", video.title); put("author", video.author)
                 put("link", link); put("time", System.currentTimeMillis())
+                put("page_url", video.pageUrl)
+                put("author_url", video.authorUrl)
+                put("share_url", video.shareUrl)
             })
             for (i in 0 until arr.length()) {
                 if (kept.length() >= 20) break
@@ -3374,7 +3825,10 @@ class MainActivity : ComponentActivity() {
                 val cache = douyinCacheFile(video, statusView)
                 val name = safeFileName(video.title) + ".mp4"
                 saveToDownloads(cache, name, "video/mp4")
-                runOnUiThread { statusView.text = "无水印视频已保存到「下载/X配音/$name」" }
+                runOnUiThread {
+                    statusView.text = "无水印视频已保存到「下载/X配音/$name」"
+                    resetFabToGenerate()
+                }
             } catch (e: Exception) {
                 runOnUiThread { statusView.text = "下载失败：${e.message}" }
             } finally { douyinBusy = false }
@@ -3393,7 +3847,10 @@ class MainActivity : ComponentActivity() {
                 Douyin.extractAudioM4a(cache, m4a)
                 val name = safeFileName(video.title) + ".m4a"
                 saveToDownloads(m4a, name, "audio/mp4")
-                runOnUiThread { statusView.text = "语音已保存到「下载/X配音/$name」" }
+                runOnUiThread {
+                    statusView.text = "语音已保存到「下载/X配音/$name」"
+                    resetFabToGenerate()
+                }
             } catch (e: Exception) {
                 runOnUiThread { statusView.text = "下载语音失败：${e.message}" }
             } finally { douyinBusy = false }
@@ -3439,7 +3896,10 @@ class MainActivity : ComponentActivity() {
         video: DouyinVideo, wav: File, heardText: String, statusView: TextView,
         avatarFile: File? = null,
     ) = showVoiceSheet(video.author, wav, heardText, statusView, avatarFile,
-        douyinUrl = video.pageUrl.ifEmpty { video.authorUrl })
+        // Long-press jumps to the author's Douyin homepage first;
+        // video page / original share link only as fallback.
+        douyinUrl = video.authorUrl.ifEmpty { video.pageUrl }
+            .ifEmpty { video.shareUrl })
 
     /**
      * Rough emotion guess for a clone reference WAV (24kHz mono):
@@ -3693,7 +4153,8 @@ class MainActivity : ComponentActivity() {
             background = rounded(green, 28)
             stateListAnimator = null
             setOnClickListener {
-                val name = nameInput.text.toString().trim().ifBlank { defaultName }
+                val name = nameInput.text.toString().trim()
+                    .ifBlank { defaultName.trim() }.ifBlank { "我的音色" }
                 val refText = textInput.text.toString().trim()
                 if (refText.isEmpty()) {
                     toast("请填写视频里说的话，克隆才像")
@@ -3711,8 +4172,10 @@ class MainActivity : ComponentActivity() {
                     if (douyinUrl.isNotEmpty()) put("douyin_url", douyinUrl)
                     if (avatarFile != null) put("avatar", avatarFile.absolutePath)
                 })
-                // New voice becomes the selected one right away.
-                val newIndex = arr.length() - 1
+                // New voice becomes the selected one right away. Index
+                // in the filtered allVoices() list (stale entries whose
+                // files are gone are skipped there), not raw arr size.
+                val newIndex = allVoices().size
                 prefs().edit()
                     .putString("custom_voices", arr.toString())
                     .putInt("selected_voice", newIndex)
@@ -4050,6 +4513,7 @@ class MainActivity : ComponentActivity() {
                         put("glass_transparency", glassTransparency)
                         put("update_mirror", p.getString("update_mirror", "") ?: "")
                         put("quality_steps", qualitySteps)
+                        put("effect_preset", effectPreset)
                         put("auto_check_update", autoCheckUpdate)
                     })
                 }
@@ -4255,6 +4719,8 @@ class MainActivity : ComponentActivity() {
                     editor.putString("update_mirror", settings.optString("update_mirror", ""))
                     editor.putInt("quality_steps",
                         if (settings.optInt("quality_steps", 8) == 4) 4 else 8)
+                    editor.putInt("effect_preset",
+                        settings.optInt("effect_preset", 0).coerceIn(0, 4))
                     editor.putBoolean("auto_check_update",
                         settings.optBoolean("auto_check_update", true))
                 }
@@ -4288,7 +4754,7 @@ class MainActivity : ComponentActivity() {
         content.addView(label("删除音色「${voice.name}」？", 22f, bold = true).apply {
             setPadding(0, dp(18), 0, 0)
         })
-        content.addView(label("删除后这个音色就没了，提取的声音文件也会一起删掉。内置音色不受影响。",
+        content.addView(label("删除后这个音色就没了，提取的声音文件也会一起删掉。",
             14f, color = subColor()).apply { setPadding(0, dp(8), 0, 0) })
         lateinit var dialog: android.app.Dialog
         content.addView(Button(this).apply {
@@ -4308,6 +4774,7 @@ class MainActivity : ComponentActivity() {
                         if (o.optString("path") != voice.assetPath) kept.put(o)
                     }
                     val deletedIndex = allVoices().indexOfFirst { it.assetPath == voice.assetPath }
+                    val wasSelected = deletedIndex == selectedVoiceIndex
                     prefs().edit().putString("custom_voices", kept.toString()).apply()
                     File(voice.assetPath).delete()
                     referenceCache.remove(voice.assetPath)
@@ -4327,7 +4794,15 @@ class MainActivity : ComponentActivity() {
                     if (selectedVoiceIndex >= allVoices().size) selectedVoiceIndex = 0
                     // Keep the persisted selection in step with the shift, so
                     // a cold start doesn't restore a stale index.
-                    prefs().edit().putInt("selected_voice", selectedVoiceIndex).apply()
+                    val ed = prefs().edit()
+                        .putInt("selected_voice", selectedVoiceIndex)
+                    // Deleted the selected voice: script/speed must
+                    // follow the voice that takes its place, not keep
+                    // speaking the deleted voice's reference text.
+                    if (wasSelected) {
+                        ed.putBoolean("script_reset_to_voice", true)
+                    }
+                    ed.apply()
                     toast("已删除音色：${voice.name}")
                     recreate()
                 } catch (e: Exception) {
@@ -4589,6 +5064,14 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        // Process-level (not per-Activity) busy flags: recreate() on
+        // dark-mode/theme/rotation must not let the new instance start
+        // a second generation/model-or-update download writing the
+        // same .part file while the old thread is still running
+        // (shutdownNow cannot interrupt a blocked socket read).
+        @Volatile private var generationBusy = false
+        @Volatile private var updateBusy = false
+        @Volatile private var modelVerified = false
         private const val UPDATE_API_URL =
             "https://api.github.com/repos/510790312-qq/bodle-voice/releases/latest"
 

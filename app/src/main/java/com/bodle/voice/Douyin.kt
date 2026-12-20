@@ -23,6 +23,7 @@ data class DouyinVideo(
     val avatarUrl: String? = null,
     val pageUrl: String = "",   // canonical video page
     val authorUrl: String = "", // author homepage when known
+    val shareUrl: String = "",  // original pasted share link
 )
 
 object Douyin {
@@ -143,6 +144,7 @@ object Douyin {
                     authorUrl = Regex(""""sec_uid"\s*:\s*"([^"]+)"""")
                         .find(html)?.groupValues?.get(1)
                         ?.let { "https://www.douyin.com/user/$it" } ?: "",
+                    shareUrl = shareUrl,
                 )
             }
             throw IllegalStateException("解析失败，抖音返回了验证页，关掉 VPN 或换个网络再试")
@@ -189,6 +191,7 @@ object Douyin {
             authorUrl = if (secUid.isNotEmpty()) {
                 "https://www.douyin.com/user/$secUid"
             } else "",
+            shareUrl = shareUrl,
         )
     }
 

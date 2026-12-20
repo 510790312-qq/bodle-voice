@@ -244,3 +244,62 @@ class PinIconView(context: Context) : View(context) {
         return true
     }
 }
+
+/**
+ * Share icon drawn as vector paths: rounded box with an up arrow
+ * rising out of it (iOS-style share glyph). Replaces the ⤴ text
+ * glyph, which rendered inconsistently across fonts.
+ */
+class ShareIconView(context: Context) : View(context) {
+    var accent: Int = Color.parseColor("#5EA8FF")
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    init {
+        isClickable = true
+        contentDescription = "分享配音"
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        // 24x24 unit space, centred with padding.
+        val s = minOf(width, height) / 30f
+        canvas.save()
+        canvas.translate(width / 2f, height / 2f)
+        canvas.scale(s, s)
+        canvas.translate(-12f, -12f)
+        paint.color = accent
+        paint.strokeWidth = 2.1f
+        // Box: open top so the arrow rises out of it.
+        val box = Path().apply {
+            moveTo(8.5f, 10f)
+            lineTo(4.8f, 10f)
+            quadTo(3.5f, 10f, 3.5f, 11.3f)
+            lineTo(3.5f, 19.2f)
+            quadTo(3.5f, 20.5f, 4.8f, 20.5f)
+            lineTo(19.2f, 20.5f)
+            quadTo(20.5f, 20.5f, 20.5f, 19.2f)
+            lineTo(20.5f, 11.3f)
+            quadTo(20.5f, 10f, 19.2f, 10f)
+            lineTo(15.5f, 10f)
+        }
+        canvas.drawPath(box, paint)
+        // Up arrow: shaft + head.
+        canvas.drawLine(12f, 15.5f, 12f, 3.8f, paint)
+        val head = Path().apply {
+            moveTo(7.6f, 7.6f)
+            lineTo(12f, 3.4f)
+            lineTo(16.4f, 7.6f)
+        }
+        canvas.drawPath(head, paint)
+        canvas.restore()
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+}
