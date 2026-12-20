@@ -2216,6 +2216,25 @@ class MainActivity : ComponentActivity() {
         setStatus("模型下载好了，正在加载…")
     }
 
+    /** Japanese clone model pack (~590MB) on first Japanese use. */
+    private fun ensureJaModel(): File {
+        val mirror = prefs().getString("update_mirror", "")?.trim() ?: ""
+        downloadingModel = true
+        try {
+            return JaModel.ensure(this, mirror,
+                isCancelled = { cancelModelDownload },
+                download = { url, dest, size, onProgress ->
+                    downloadFileMultiThread(
+                        url, dest, size,
+                        isCancelled = { cancelModelDownload },
+                        onProgress = onProgress)
+                },
+                onStatus = { setStatus(it) })
+        } finally {
+            downloadingModel = false
+        }
+    }
+
     private fun ensureEngine(): OfflineTts {
         tts?.let { return it }
         setStatus("正在加载模型…（第一次可能要十几秒）")
@@ -2459,7 +2478,9 @@ class MainActivity : ComponentActivity() {
                     out.append(' ').append(two).append(' ')
                     lastKana = two; i += 2
                 }
-                one == "っ" -> { out.append(' '); i++ }
+                one == "っ" -> {
+                    out.append(" っ "); lastKana = one; i++
+                }
                 one == "ー" -> {
                     if (lastKana.isNotEmpty()) {
                         out.append(' ').append(lastKana).append(' ')
@@ -3318,6 +3339,9 @@ class MainActivity : ComponentActivity() {
             val text: String, val emotion: Int,
             val isFirst: Boolean, val isLast: Boolean,
             val hasLaughter: Boolean,
+            // Kana segment: GPT-SoVITS true clone instead of
+            // ZipVoice; text keeps the raw Japanese.
+            val isJapanese: Boolean = false,
         ) : GenJob()
         object Pause : GenJob()
     }
@@ -3333,6 +3357,35 @@ class MainActivity : ComponentActivity() {
      * standalone laugh and leaves the current emotion unchanged.
      * Unknown [xxx] is not a tag and stays literal text.
      */
+    /** Split Japanese raw text into <=60-char sentence chunks. */
+    private fun splitJapanese(segment: String): List<String> {
+        val parts = Regex("[^。！？!?\n]+[。！？!?]?")
+            .findAll(segment).map { it.value.trim() }
+            .filter { it.any { c -> c.isLetterOrDigit() } }.toList()
+        val out = ArrayList<String>()
+        var cur = ""
+        for (part in parts) {
+            if (cur.isNotEmpty() && cur.length + part.length > 60) {
+                out.add(cur); cur = ""
+            }
+            if (part.length > 60) {
+                if (cur.isNotEmpty()) { out.add(cur); cur = "" }
+                var rest = part
+                while (rest.length > 60) {
+                    val cut = rest.lastIndexOf('、', 60)
+                        .takeIf { it > 20 } ?: 60
+                    out.add(rest.substring(0, cut + 1))
+                    rest = rest.substring(cut + 1)
+                }
+                cur = rest
+            } else {
+                cur += part
+            }
+        }
+        if (cur.isNotBlank()) out.add(cur)
+        return out.ifEmpty { listOf(segment.trim()) }
+    }
+
     private fun parseEmotionJobs(text: String, defaultEmotion: Int): List<GenJob> {
         val tagRegex = Regex(
             "\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|悲伤|生气|愤怒|偷摸|低语|叹息|休息|重点|停顿)\\]")
@@ -3351,6 +3404,20 @@ class MainActivity : ComponentActivity() {
         val jobs = mutableListOf<GenJob>()
         var current = defaultEmotion
         fun addSegment(segment: String, emotion: Int) {
+            if (hasKana(segment)) {
+                // Japanese: keep raw text for GPT-SoVITS, split on
+                // sentence punctuation, cap chunk length (t2s loop
+                // is autoregressive; long chunks leak/drift).
+                val chunks = splitJapanese(segment)
+                chunks.forEachIndexed { i, chunk ->
+                    jobs.add(GenJob.Speech(
+                        chunk, emotion,
+                        isFirst = i == 0,
+                        isLast = i == chunks.lastIndex,
+                        hasLaughter = false, isJapanese = true))
+                }
+                return
+            }
             val chunks = splitText(segment)
             val hasLaughter = chunks.any { it.contains('哈') }
             chunks.forEachIndexed { i, chunk ->
@@ -3505,11 +3572,16 @@ class MainActivity : ComponentActivity() {
             val started = System.currentTimeMillis()
             try {
                 ensureEngineLibs()
-                ensureModelDownloaded()
-                val engine = ensureEngine()
+                val hasJapanese = speechJobs.any { it.isJapanese }
+                val hasZipVoice = speechJobs.any { !it.isJapanese }
+                // Japanese-only scripts skip the ZipVoice model
+                // download; mixed scripts fetch both packs.
+                if (hasZipVoice) ensureModelDownloaded()
+                val jaDir = if (hasJapanese) ensureJaModel() else null
+                val engine = if (hasZipVoice) ensureEngine() else null
                 val ref = readReferenceWav(voice.assetPath)
                 val all = ArrayList<Float>()
-                var sampleRate = engine.sampleRate()
+                var sampleRate = 24000
                 var speechIndex = 0
                 var afterPause = false
                 for (job in jobs) {
@@ -3531,24 +3603,46 @@ class MainActivity : ComponentActivity() {
                                 "（${emotionNames[job.emotion]}）"
                             } else ""
                             setStatus("正在生成第 $speechIndex/${speechJobs.size} 段$emoTag…\n「${job.text.take(40)}」")
-                            val gen = GenerationConfig(
-                                silenceScale = 0.2f,
-                                speed = (baseSpeed *
-                                    emotionSpeedMultiplier(job.emotion))
-                                    .coerceIn(0.5f, 1.6f),
-                                referenceAudio = ref,
-                                referenceSampleRate = 24000,
-                                referenceText = japaneseToRomaji(voice.referenceText),
-                                numSteps = steps,
-                            )
-                            val audio = engine.generateWithConfig(
-                                emotionText(
-                                    job.text, job.emotion,
-                                    isFirst = job.isFirst,
-                                    isLast = job.isLast,
-                                    hasLaughter = job.hasLaughter,
-                                ), gen)
-                            sampleRate = audio.sampleRate
+                            val segmentSamples: FloatArray
+                            if (job.isJapanese) {
+                                // GPT-SoVITS true clone @32kHz,
+                                // resampled into the 24kHz take.
+                                // Emotion punctuation injection is
+                                // ZipVoice-specific; DSP below still
+                                // applies. Speed slider does not
+                                // apply (no length-scale input).
+                                val ja = JaEngine.generate(
+                                    this@MainActivity, jaDir!!,
+                                    spacedKanaText =
+                                        japaneseToRomaji(job.text),
+                                    ref24k = ref,
+                                    spacedKanaRef =
+                                        japaneseToRomaji(voice.referenceText),
+                                    voiceKey = voice.assetPath,
+                                    onStatus = { setStatus(it) })
+                                segmentSamples =
+                                    JaEngine.resample(ja, 32000, 24000)
+                            } else {
+                                val gen = GenerationConfig(
+                                    silenceScale = 0.2f,
+                                    speed = (baseSpeed *
+                                        emotionSpeedMultiplier(job.emotion))
+                                        .coerceIn(0.5f, 1.6f),
+                                    referenceAudio = ref,
+                                    referenceSampleRate = 24000,
+                                    referenceText =
+                                        japaneseToRomaji(voice.referenceText),
+                                    numSteps = steps,
+                                )
+                                val audio = engine!!.generateWithConfig(
+                                    emotionText(
+                                        job.text, job.emotion,
+                                        isFirst = job.isFirst,
+                                        isLast = job.isLast,
+                                        hasLaughter = job.hasLaughter,
+                                    ), gen)
+                                segmentSamples = audio.samples
+                            }
                             if (all.isNotEmpty() && !afterPause) {
                                 repeat(sampleRate / 4) { all.add(0f) }
                             }
@@ -3558,7 +3652,7 @@ class MainActivity : ComponentActivity() {
                             // edge fades stop boundary clicks.
                             val segment = applyEmotionAudio(
                                 trimSegmentArtifacts(
-                                    audio.samples, sampleRate,
+                                    segmentSamples, sampleRate,
                                     skipHead = job.text.trim() in
                                         listOf("哈哈", "唉…", "唉")),
                                 job.emotion)

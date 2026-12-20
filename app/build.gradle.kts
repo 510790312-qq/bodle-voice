@@ -12,8 +12,8 @@ android {
         applicationId = "x.yy.py"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.1.4"
+        versionCode = 5
+        versionName = "1.1.5"
 
         // sherpa-onnx AAR ships several ABIs; phones are arm64-v8a.
         ndk {
@@ -109,6 +109,13 @@ android {
 // downloaded once on first use (see EngineLibs). The small
 // libandroidx.graphics.path.so stays.
 androidComponents {
+    // ORT native libs never ship: core comes from sherpa, the
+    // 111KB JNI lib downloads with the Japanese model pack.
+    onVariants(selector().all()) { variant ->
+        variant.packaging.jniLibs.excludes.addAll(
+            listOf("lib/**/libonnxruntime4j_jni.so")
+        )
+    }
     onVariants(selector().withFlavor("package" to "mini")) { variant ->
         variant.packaging.jniLibs.excludes.addAll(
             listOf(
@@ -126,6 +133,12 @@ dependencies {
     add("liteImplementation", files("libs/sherpa-onnx-2.0.4.aar"))
     add("miniImplementation", files("libs/sherpa-onnx-2.0.4-noload.aar"))
     implementation(files("libs/jump3r-1.0.5.jar"))
+    // GPT-SoVITS Japanese clone (v1.1.5): ORT Java API from a
+    // patched onnxruntime-android 1.28.0 AAR (loadLibrary
+    // neutralized, no .so in any APK). libonnxruntime4j_jni.so
+    // (111KB) downloads with the ja-model pack and binds to the
+    // sherpa-bundled libonnxruntime.so (1.28.2, same SONAME).
+    implementation(files("libs/onnxruntime-android-1.28.0-noload.aar"))
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.2.21")
     implementation("androidx.activity:activity:1.10.1")
     implementation("androidx.compose.ui:ui:1.9.4")

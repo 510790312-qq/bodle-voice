@@ -1,0 +1,182 @@
+package com.bodle.voice
+
+import android.content.Context
+import java.io.File
+import java.security.MessageDigest
+
+/**
+ * GPT-SoVITS Japanese model pack (~604MB), downloaded once on
+ * first Japanese generation from the fixed `ja-model-v1` release
+ * into filesDir/ja-model. Same pattern as EngineLibs / ZipVoice
+ * model: mirror prefix, multi-thread Downloader via injected
+ * lambda, per-file size+SHA-256, .part + rename, mirror failure
+ * falls back to direct, cancel via caller's flag.
+ *
+ * Asset list is the exact output of scripts/make-ja-model.py
+ * (base-zero ONNX conversion + hubert + fp16 speaker_encoder +
+ * ORT JNI lib + ja_manifest.json). If the pack is regenerated,
+ * update sizes/hashes here and in the script together.
+ */
+object JaModel {
+    private const val BASE_URL =
+        "https://github.com/510790312-qq/bodle-voice" +
+            "/releases/download/ja-model-v1/"
+
+    // name, size, sha256
+    val FILES = listOf(
+        Triple("t2s_encoder_fp32.onnx", 14568L,
+            "f6eb1acd47c8e6d36b777886981a49122e8e070a5eb9888d458fb188dc139f75"),
+        Triple("t2s_encoder_fp32.bin", 11465732L,
+            "26f9894d6d713513516d34e3a20e4a9487b11784c2e17e3177aeb5b8c4e9fb1e"),
+        Triple("t2s_first_stage_decoder_fp32.onnx", 416803L,
+            "868f395999508905128c5325c5db4f4b37b2e70e04d6e2719fec64cbb60ee7f9"),
+        Triple("t2s_stage_decoder_fp32.onnx", 417625L,
+            "3f02881c517423deb610f86d5441bd9825937c5069f3887cacefa1e9dc403b0d"),
+        Triple("t2s_shared_fp16.bin", 153413634L,
+            "52350b81f9a3fbaa0f707c6c45af85f0edec6ec64231440ea75f9b049bffdabd"),
+        Triple("vits_fp32.onnx", 1611210L,
+            "2f918e08a1bfecc568de4cc5dc96135cb8baf37a07f4eb4ec9258a4854fcd3f3"),
+        Triple("vits_fp16.bin", 124345856L,
+            "ed4eeaf2b97eeb8779ea07fb704c93f0b55c70f5b345d9dfbeed0f2813ba086d"),
+        Triple("prompt_encoder_fp32.onnx", 44464L,
+            "c4a3d8c1e385a17aecb7bd9c5ede5707ba390f85c3eb49b388deeaaaf53d2748"),
+        Triple("prompt_encoder_fp16.bin", 44262912L,
+            "3647875f33deff144581647b0684da4361e5b747395c2639bca9d72e63006e8a"),
+        Triple("chinese-hubert-base.onnx", 237741L,
+            "f517f4270ed864fd84594662838c581b63ff4178f73572882e3737c4dacd68ac"),
+        Triple("chinese-hubert-base_weights_fp16.bin", 188741632L,
+            "83abf6483f49d51fa4da5634c7131a2670f01da96b94263cafdb564d24e92cea"),
+        Triple("speaker_encoder.onnx", 1845365L,
+            "12ce244dfb23e2c30cdc0a3d14b14d87dcf321e24e58a44c64c76c072fa434f1"),
+        Triple("speaker_encoder_fp16.bin", 91514718L,
+            "ff24b84a1e9d7de89b4755ff3d92d50f3f0c3c4b4fbf11e5eb8245778e788666"),
+        Triple("libonnxruntime4j_jni.so", 111648L,
+            "99db53ca399095cfa17f3f40924b1012a0ff5846c32198e8cef01dd8480f6b45"),
+        // ja_manifest.json size/hash filled by make-ja-model.py;
+        // placeholder replaced at pack time (see script output).
+        Triple("ja_manifest.json", MANIFEST_SIZE, MANIFEST_SHA256),
+    )
+
+    private const val MANIFEST_SIZE = 166682L
+    private const val MANIFEST_SHA256 =
+        "d7e62212faf2977668da9db2293f103dae602c826fea9c5f6c1acc13cf89d3bc"
+
+    fun dir(context: Context): File =
+        File(context.filesDir, "ja-model").apply { mkdirs() }
+
+    fun ready(context: Context): Boolean {
+        val d = dir(context)
+        return FILES.all { (name, size, _) ->
+            val f = File(d, name)
+            f.exists() && (size == 0L || f.length() == size)
+        }
+    }
+
+    @Volatile private var verified = false
+
+    /**
+     * Download missing/corrupt files. [download] is the caller's
+     * Downloader wrapper (url, dest, size, onProgress) honouring
+     * its cancel flag; [isCancelled] mirrors that flag so mirror
+     * fallback does not retry after a user cancel.
+     */
+    @Synchronized
+    fun ensure(
+        context: Context,
+        mirror: String,
+        isCancelled: () -> Boolean,
+        download: (url: String, dest: File, size: Long,
+                   onProgress: (Long, Long, Double) -> Unit) -> Unit,
+        onStatus: (String) -> Unit,
+    ): File {
+        val d = dir(context)
+        if (ready(context)) {
+            if (verified) return d
+            // Same-size corruption check once per process.
+            var ok = true
+            for ((name, _, sha) in FILES) {
+                if (sha.isEmpty()) continue
+                val f = File(d, name)
+                if (sha256(f) != sha) { f.delete(); ok = false }
+            }
+            if (ok) { verified = true; return d }
+        }
+        val total = FILES.sumOf { it.second }
+        var done = FILES.sumOf { (name, size, _) ->
+            val f = File(d, name)
+            if (f.exists() && f.length() == size) size else 0L
+        }
+        onStatus("首次日语生成需下载日语克隆模型（约 " +
+            "${total / 1024 / 1024}MB），下载后离线可用…")
+        for ((name, size, sha) in FILES) {
+            val dest = File(d, name)
+            if (dest.exists() && (size == 0L || dest.length() == size) &&
+                (sha.isEmpty() || sha256(dest) == sha)) {
+                continue
+            }
+            if (dest.exists()) dest.delete()
+            val url = BASE_URL + name
+            val part = File(d, "$name.part")
+            val baseDone = done
+            fun fetch(fetchUrl: String) {
+                if (part.exists()) part.delete()
+                download(fetchUrl, part, size) { dl, _, speedBps ->
+                    val pct = if (total > 0) {
+                        ((baseDone + dl) * 100 / total).toInt()
+                            .coerceIn(0, 100)
+                    } else 0
+                    onStatus("正在下载日语模型 $pct% · " +
+                        "%.1f MB/s（约 ${total / 1024 / 1024}MB，只下一次）…"
+                            .format(speedBps / 1024.0 / 1024.0))
+                }
+            }
+            try {
+                if (mirror.isBlank()) {
+                    fetch(url)
+                } else {
+                    try {
+                        fetch(mirror + url)
+                    } catch (e: Exception) {
+                        if (isCancelled()) throw e
+                        onStatus("镜像下载失败，改直连下载日语模型…")
+                        fetch(url)
+                    }
+                }
+            } catch (e: Exception) {
+                part.delete()
+                if (isCancelled()) {
+                    throw IllegalStateException("已取消日语模型下载")
+                }
+                throw IllegalStateException(
+                    "日语模型下载失败：${e.message}，检查网络后重试")
+            }
+            if ((size > 0 && part.length() != size) ||
+                (sha.isNotEmpty() && sha256(part) != sha)) {
+                part.delete()
+                throw IllegalStateException(
+                    "日语模型文件校验失败，已删除，请重新生成重试")
+            }
+            if (dest.exists()) dest.delete()
+            if (!part.renameTo(dest)) {
+                part.copyTo(dest, overwrite = true); part.delete()
+            }
+            done = baseDone + size
+        }
+        verified = true
+        onStatus("日语模型下载好了，正在加载…")
+        return d
+    }
+
+    private fun sha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+}
