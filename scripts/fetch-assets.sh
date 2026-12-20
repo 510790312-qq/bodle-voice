@@ -32,6 +32,9 @@ cp /tmp/bodle-voice-dl/jump3r-1.0.5.jar app/libs/
 # (shipped lexicon is Chinese-only; sherpa-onnx >=2.0 ignores the
 # espeak-ng data dir). Generated from CMUdict, ~126k words.
 python3 scripts/make-en-lexicon.py /tmp/bodle-voice-dl/cmudict.dict "$MODEL_DIR/lexicon.txt"
+# Japanese synthesis: kana->IPA entries (romaji syllables read as
+# English words and garble). App feeds space-separated kana.
+python3 scripts/make-ja-lexicon.py "$MODEL_DIR/lexicon.txt"
 # Built-in voices removed in v1.3.11: no reference WAVs to decode.
 
 echo "assets ready"

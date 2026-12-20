@@ -236,6 +236,14 @@ object Asr {
         }
     }
 
+    /** True when the SenseVoice model is already on disk, so the
+     *  multilingual route costs no download. */
+    fun hasSenseModel(context: Context): Boolean {
+        val f = File(File(context.filesDir, "asr"),
+            "sense-voice.int8.onnx")
+        return f.exists() && f.length() == SENSE_SIZE
+    }
+
     /** Multilingual (zh/en/ja/ko/yue) transcription of a 24 kHz
      *  mono PCM16 WAV, for Japanese etc. clone reference text. */
     fun transcribeMultilingual(

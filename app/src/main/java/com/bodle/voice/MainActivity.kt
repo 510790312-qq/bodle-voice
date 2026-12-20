@@ -2310,8 +2310,8 @@ class MainActivity : ComponentActivity() {
         text.any { it in '\u3040'..'\u30ff' }
 
     /**
-     * Japanese -> space-separated romaji syllables for the zh/en
-     * ZipVoice lexicon. Common kanji words map to kana first;
+     * Japanese -> space-separated kana for the lexicon kana->IPA
+     * entries (romaji syllables read as English words, garbled). Common kanji words map to kana first;
      * remaining kanji in a kana sentence are left for the Chinese
      * reading (approximate). Text without kana is returned as-is,
      * so pure-Chinese/English scripts are untouched. Kanji-only
@@ -2324,7 +2324,7 @@ class MainActivity : ComponentActivity() {
         // Common kanji words -> kana (longest first).
         val words = listOf(
             "ありがとう" to "ありがとう", "日本語" to "にほんご",
-            "こんにちは" to "こんにちは", "こんばんは" to "こんばんは",
+            "こんにちは" to "こんにちわ", "こんばんは" to "こんばんわ",
             "おはよう" to "おはよう", "さようなら" to "さようなら",
             "すみません" to "すみません", "お願い" to "おねがい",
             "今日" to "きょう", "明日" to "あした", "昨日" to "きのう",
@@ -2373,75 +2373,99 @@ class MainActivity : ComponentActivity() {
             "頑張る" to "がんばる", "頑張って" to "がんばって",
         ).sortedByDescending { it.first.length }
         for ((kanji, kana) in words) t = t.replace(kanji, kana)
+        // Single-kanji readings for SenseVoice transcripts (俺/鑑賞/
+        // 大性...). Approximate on/kun choice; unmapped kanji are
+        // left and read as Chinese, which mismatches the reference.
+        val singleKanji = mapOf(
+            "俺" to "おれ", "私" to "わたし", "僕" to "ぼく", "君" to "きみ",
+            "彼" to "かれ", "彼女" to "かのじょ", "誰" to "だれ", "何" to "なに",
+            "鑑" to "かん", "賞" to "しょう", "感" to "かん", "傷" to "しょう",
+            "大" to "だい", "性" to "せい", "好" to "す", "見" to "み",
+            "手" to "て", "今" to "いま", "日" to "ひ", "月" to "つき",
+            "年" to "とし", "時" to "とき", "間" to "あいだ", "分" to "ふん",
+            "秒" to "びょう", "朝" to "あさ", "昼" to "ひる", "夜" to "よる",
+            "晩" to "ばん", "先" to "さき", "生" to "せい", "学" to "がく",
+            "校" to "こう", "電" to "でん", "車" to "しゃ", "天" to "てん",
+            "気" to "き", "友" to "とも", "達" to "だち", "家" to "いえ",
+            "族" to "ぞく", "仕" to "し", "事" to "ごと", "会" to "かい",
+            "社" to "しゃ", "店" to "みせ", "駅" to "えき", "道" to "みち",
+            "山" to "やま", "川" to "かわ", "海" to "うみ", "空" to "そら",
+            "雨" to "あめ", "雪" to "ゆき", "花" to "はな", "桜" to "さくら",
+            "猫" to "ねこ", "犬" to "いぬ", "鳥" to "とり", "魚" to "さかな",
+            "水" to "みず", "茶" to "ちゃ", "酒" to "さけ", "飯" to "はん",
+            "本" to "ほん", "歌" to "うた", "映" to "えい", "画" to "が",
+            "音" to "おん", "楽" to "がく", "写" to "しゃ", "真" to "しん",
+            "言" to "こと", "葉" to "ば", "声" to "こえ", "心" to "こころ",
+            "夢" to "ゆめ", "愛" to "あい", "恋" to "こい", "元" to "げん",
+            "丈" to "じょう", "夫" to "ぶ", "当" to "とう", "番" to "ばん",
+            "緒" to "しょ", "全" to "ぜん", "部" to "ぶ", "少" to "すこ",
+            "沢" to "たく", "早" to "はや", "遅" to "おそ", "小" to "ちい",
+            "新" to "あたら", "古" to "ふる", "暑" to "あつ", "寒" to "さむ",
+            "忙" to "いそが", "嬉" to "うれ", "悲" to "かな", "美" to "おい",
+            "味" to "み", "可" to "か", "綺" to "き", "麗" to "れい",
+            "有" to "ゆう", "名" to "めい", "行" to "い", "来" to "く",
+            "帰" to "かえ", "聞" to "き", "話" to "はな", "言" to "い",
+            "思" to "おも", "知" to "し", "買" to "か", "食" to "た",
+            "飲" to "の", "寝" to "ね", "起" to "お", "働" to "はたら",
+            "遊" to "あそ", "笑" to "わら", "泣" to "な", "踊" to "おど",
+            "走" to "はし", "歩" to "ある", "止" to "と", "始" to "はじ",
+            "終" to "お", "頑" to "がん", "張" to "ば", "男" to "おとこ",
+            "女" to "おんな", "子" to "こ", "供" to "ども", "人" to "ひと",
+            "東" to "とう", "京" to "きょう", "大" to "おお", "阪" to "さか",
+            "都" to "と", "午" to "ご", "前" to "ぜん", "後" to "ご",
+            "昨" to "きのう", "明" to "あした", "来" to "らい", "去" to "きょ",
+            "谷" to "たに", "洋" to "よう", "部" to "ぶ", "月" to "がつ",
+            "対" to "たい", "戦" to "せん", "長" to "ちょう", "押" to "お",
+            "死" to "し", "夏" to "なつ", "光" to "ひかり", "闇" to "やみ",
+            "怖" to "こわ", "痛" to "いた", "強" to "つよ", "弱" to "よわ",
+            "近" to "ちか", "遠" to "とお", "高" to "たか", "安" to "やす",
+            "低" to "ひく", "広" to "ひろ", "狭" to "せま", "明" to "あか",
+            "暗" to "くら", "重" to "おも", "軽" to "かる", "多" to "おお",
+            "同" to "おな", "違" to "ちが", "正" to "ただ", "悪" to "わる",
+            "良" to "よ", "真" to "ま", "嘘" to "うそ", "神" to "かみ",
+            "悪" to "あく", "魔" to "ま", "王" to "おう", "姫" to "ひめ",
+            "様" to "さま", "殿" to "どの", "君" to "くん", "氏" to "し",
+        )
+        t = t.map { c -> singleKanji[c.toString()] ?: c.toString() }
+            .joinToString("")
         // Katakana -> hiragana for one table.
         t = t.map { c ->
             if (c in '\u30a1'..'\u30f6') (c.code - 0x60).toChar() else c
         }.joinToString("")
-        // Mora table. Syllables missing from the English lexicon
-        // (ri/gi/za/zu/bu/pe/sho...) use near homophones that exist
-        // (ree/gee/zoo/boo/pay/show); palatalised mora split in two.
-        val mora = mapOf(
-            "あ" to "a", "い" to "i", "う" to "u", "え" to "e", "お" to "o",
-            "か" to "ka", "き" to "ki", "く" to "ku", "け" to "ke", "こ" to "ko",
-            "さ" to "sa", "し" to "shi", "す" to "su", "せ" to "se", "そ" to "so",
-            "た" to "ta", "ち" to "chi", "つ" to "tsu", "て" to "te", "と" to "to",
-            "な" to "na", "に" to "ni", "ぬ" to "nu", "ね" to "ne", "の" to "no",
-            "は" to "ha", "ひ" to "hi", "ふ" to "fu", "へ" to "he", "ほ" to "ho",
-            "ま" to "ma", "み" to "mi", "む" to "mu", "め" to "me", "も" to "mo",
-            "や" to "ya", "ゆ" to "yu", "よ" to "yo",
-            "ら" to "ra", "り" to "ree", "る" to "ru", "れ" to "re", "ろ" to "ro",
-            "わ" to "wa", "を" to "wo", "ん" to "n",
-            "が" to "ga", "ぎ" to "gee", "ぐ" to "gu", "げ" to "gay", "ご" to "go",
-            "ざ" to "sa", "じ" to "ji", "ず" to "zoo", "ぜ" to "ze", "ぞ" to "zoh",
-            "だ" to "da", "ぢ" to "ji", "づ" to "zoo", "で" to "de", "ど" to "do",
-            "ば" to "ba", "び" to "bi", "ぶ" to "boo", "べ" to "be", "ぼ" to "bo",
-            "ぱ" to "pa", "ぴ" to "pi", "ぷ" to "pu", "ぺ" to "pay", "ぽ" to "po",
-            "ぁ" to "a", "ぃ" to "i", "ぅ" to "u", "ぇ" to "e", "ぉ" to "o",
-            "ゃ" to "ya", "ゅ" to "yu", "ょ" to "yo", "ゎ" to "wa",
-            "きゃ" to "ki ya", "きゅ" to "ki yu", "きょ" to "ki yo",
-            "しゃ" to "sha", "しゅ" to "shu", "しょ" to "show",
-            "ちゃ" to "cha", "ちゅ" to "chu", "ちょ" to "cho",
-            "にゃ" to "ni ya", "にゅ" to "ni yu", "にょ" to "ni yo",
-            "ひゃ" to "hi ya", "ひゅ" to "hi yu", "ひょ" to "hi yo",
-            "みゃ" to "mi ya", "みゅ" to "mi yu", "みょ" to "mi yo",
-            "りゃ" to "ree ya", "りゅ" to "ree yu", "りょ" to "ree yo",
-            "ぎゃ" to "gee ya", "ぎゅ" to "gee yu", "ぎょ" to "gee yo",
-            "じゃ" to "ja", "じゅ" to "ju", "じょ" to "jo",
-            "びゃ" to "bi ya", "びゅ" to "bi yu", "びょ" to "bi yo",
-            "ぴゃ" to "pi ya", "ぴゅ" to "pi yu", "ぴょ" to "pi yo",
+        // Feed space-separated kana: the lexicon carries kana->IPA
+        // entries (scripts/make-ja-lexicon.py). Romaji syllables
+        // pronounced as English words (hi=hai, te=ti) and garbled
+        // Japanese — measured 2026-12-21, kana IPA back-transcribes
+        // recognisably better. Digraphs stay one token (きょ).
+        val digraphs = setOf(
+            "きゃ", "きゅ", "きょ", "しゃ", "しゅ", "しょ",
+            "ちゃ", "ちゅ", "ちょ", "にゃ", "にゅ", "にょ",
+            "ひゃ", "ひゅ", "ひょ", "みゃ", "みゅ", "みょ",
+            "りゃ", "りゅ", "りょ", "ぎゃ", "ぎゅ", "ぎょ",
+            "じゃ", "じゅ", "じょ", "びゃ", "びゅ", "びょ",
+            "ぴゃ", "ぴゅ", "ぴょ",
         )
         val out = StringBuilder()
         var i = 0
-        var lastVowel: Char? = null
+        var lastKana = ""
         while (i < t.length) {
             val two = if (i + 1 < t.length) t.substring(i, i + 2) else ""
             val one = t.substring(i, i + 1)
             when {
-                two in mora -> {
-                    out.append(' ').append(mora[two]).append(' ')
-                    lastVowel = mora[two]!!.last(); i += 2
+                two in digraphs -> {
+                    out.append(' ').append(two).append(' ')
+                    lastKana = two; i += 2
                 }
-                one == "っ" -> {
-                    // Sokuon: geminate by repeating the next mora's
-                    // onset as its own beat (がっこう -> ga k ko u).
-                    val next = mora[t.substring(i + 1, minOf(i + 3, t.length))]
-                        ?: mora[t.substring(i + 1, minOf(i + 2, t.length))]
-                    val onset = next?.takeWhile { it !in "aiueo" }
-                    if (!onset.isNullOrEmpty()) {
-                        out.append(' ').append(onset).append(' ')
-                    }
-                    i++
-                }
+                one == "っ" -> { out.append(' '); i++ }
                 one == "ー" -> {
-                    // Long vowel mark: repeat the vowel beat.
-                    if (lastVowel != null) {
-                        out.append(' ').append(lastVowel).append(' ')
+                    if (lastKana.isNotEmpty()) {
+                        out.append(' ').append(lastKana).append(' ')
                     }
                     i++
                 }
-                one in mora -> {
-                    out.append(' ').append(mora[one]).append(' ')
-                    lastVowel = mora[one]!!.last(); i++
+                one[0] in '\u3040'..'\u30ff' -> {
+                    out.append(' ').append(one).append(' ')
+                    lastKana = one; i++
                 }
                 one == "、" -> { out.append(", "); i++ }
                 one == "。" -> { out.append(". "); i++ }
@@ -3795,7 +3819,7 @@ class MainActivity : ComponentActivity() {
      * Returns heard text to error-or-null.
      */
     private fun transcribeForClone(
-        wav: File, statusView: TextView,
+        wav: File, statusView: TextView, hint: String = "",
     ): Pair<String, String?> {
         cancelCloneDownload = false
         runOnUiThread {
@@ -3804,7 +3828,40 @@ class MainActivity : ComponentActivity() {
                 statusView.text = "正在取消下载…"
             }
         }
+        // Japanese/Korean/English speech: the Chinese Paraformer
+        // returns non-empty garble (mixed latin fragments), so the
+        // old "blank or too short" fallback never fired — measured
+        // 2026-12-21 on a Kansai-dialect Douyin sample whose title
+        // has no kana: Paraformer gave "your ski ol ..." while
+        // SenseVoice gave kana. Route to SenseVoice when the hint
+        // (video title/author) has kana, the Chinese result looks
+        // garbled, or the multilingual model is already downloaded.
+        fun garbled(text: String): Boolean {
+            val letters = text.count { it.isLetter() }
+            if (letters == 0) return true
+            val latin = text.count { it in 'a'..'z' || it in 'A'..'Z' }
+            val cjk = text.count { it in '\u4e00'..'\u9fff' }
+            return latin > letters * 0.15 || cjk < letters * 0.5
+        }
+        fun multi(): String {
+            runOnUiThread {
+                statusView.text = "正在用多语言模型识别（日语等）…"
+            }
+            return Asr.transcribeMultilingual(
+                this, wav,
+                isCancelled = { cancelCloneDownload },
+            ) { msg ->
+                runOnUiThread {
+                    statusView.text = "$msg（点这里取消）"
+                }
+            }
+        }
         return try {
+            if (hasKana(hint)) {
+                val m = multi()
+                if (m.isNotBlank()) return m to null
+            }
+            runOnUiThread { statusView.text = "正在识别视频里说的话…" }
             val heard = Asr.transcribeWav(
                 this, wav,
                 isCancelled = { cancelCloneDownload },
@@ -3813,31 +3870,27 @@ class MainActivity : ComponentActivity() {
                     statusView.text = "$msg（点这里取消）"
                 }
             }
-            // Paraformer is Chinese-only: Japanese speech comes
-            // back empty or as a few garbled characters. Fall back
-            // to the multilingual SenseVoice model (downloaded
-            // once, ~239MB) and prefer its result when it looks
-            // like real speech (kana, or clearly longer).
             val durationSec = (wav.length() / 48000.0).coerceAtLeast(1.0)
-            val suspicious = heard.isBlank() ||
-                heard.length < durationSec * 1.0
+            val suspicious = heard.isBlank() || garbled(heard) ||
+                heard.length < durationSec * 1.0 ||
+                Asr.hasSenseModel(this)
             if (!suspicious) return heard to null
             try {
-                val multi = Asr.transcribeMultilingual(
-                    this, wav,
-                    isCancelled = { cancelCloneDownload },
-                ) { msg ->
-                    runOnUiThread {
-                        statusView.text = "$msg（点这里取消）"
-                    }
+                val m = multi()
+                when {
+                    m.isNotBlank() && (hasKana(m) || garbled(heard) ||
+                        m.length > heard.length) -> m to null
+                    heard.isNotBlank() && !garbled(heard) -> heard to null
+                    m.isNotBlank() -> m to null
+                    else -> heard to null
                 }
-                if (multi.isNotBlank() &&
-                    (hasKana(multi) || multi.length > heard.length)) {
-                    multi to null
-                } else heard to null
             } catch (e: Exception) {
-                if (heard.isNotBlank()) heard to null
-                else "" to (e.message ?: "识别失败")
+                if (heard.isNotBlank() && !garbled(heard)) {
+                    heard to null
+                } else {
+                    "" to ("多语言识别失败：${e.message}。" +
+                        "可点「日语/多语言重新识别」重试或手动填参考文字")
+                }
             }
         } catch (e: Exception) {
             "" to (e.message ?: "识别失败")
@@ -4316,7 +4369,9 @@ class MainActivity : ComponentActivity() {
                     } catch (e: Exception) { null }
                 }
                 runOnUiThread { statusView.text = "正在识别视频里说的话（首次需下载识别模型）…" }
-                val (heard, asrError) = transcribeForClone(wav, statusView)
+                val (heard, asrError) = transcribeForClone(
+                    wav, statusView,
+                    hint = video.title + " " + video.author)
                 runOnUiThread {
                     statusView.text = if (asrError != null) {
                         "声音已提取，但识别失败：$asrError。参考文字请手动填写视频里说的话。"
