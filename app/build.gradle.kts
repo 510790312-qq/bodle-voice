@@ -9,11 +9,11 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.bodle.voice"
+        applicationId = "x.yy.py"
         minSdk = 26
         targetSdk = 34
-        versionCode = 39
-        versionName = "1.3.15"
+        versionCode = 1
+        versionName = "1.1.1"
 
         // sherpa-onnx AAR ships several ABIs; phones are arm64-v8a.
         ndk {

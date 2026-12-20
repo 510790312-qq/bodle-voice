@@ -157,7 +157,7 @@ class MainActivity : ComponentActivity() {
     private var voiceSearchEmpty: TextView? = null
     private var backToTopBtn: Button? = null
     private var generateFab: Button? = null
-    private var regenFab: Button? = null
+    private var regenBtn: Button? = null
     // Floating button state: false = 🎙 generate, true = ▶ play the
     // just-generated MP3 (long-press downloads it). Any script/voice/
     // speed change resets it back to 🎙.
@@ -656,10 +656,6 @@ class MainActivity : ComponentActivity() {
         pageViews.forEachIndexed { i, page -> page.visibility = if (i == index) View.VISIBLE else View.GONE }
         backToTopBtn?.visibility = if (index == 1) View.VISIBLE else View.GONE
         generateFab?.visibility = if (index == 0) View.VISIBLE else View.GONE
-        regenFab?.visibility =
-            if (index == 0 && fabPlayReady && !generating) {
-                View.VISIBLE
-            } else View.GONE
     }
 
     private fun buildUi() {
@@ -840,14 +836,15 @@ class MainActivity : ComponentActivity() {
         // rendered inconsistently / unclearly across fonts.
         shareIconBtn = ShareIconView(this).apply {
             accent = accentColor()
-            background = rounded(innerColor(), 22, strokeColor())
+            // No background plate (per Bodle): bare icon, smaller.
+            background = null
             contentDescription = "分享配音"
             isEnabled = restoredLastFile?.let { File(it).exists() } == true
             alpha = if (isEnabled) 1f else 0.45f
             setOnClickListener { onSave(shareAfter = true) }
         }
-        saveSpeedRow.addView(shareIconBtn, LinearLayout.LayoutParams(dp(46), dp(46)).apply {
-            leftMargin = dp(10)
+        saveSpeedRow.addView(shareIconBtn, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+            leftMargin = dp(6)
         })
         optionCard.addView(saveSpeedRow)
         optionCard.addView(label("音效", 16f, bold = true).apply {
@@ -892,6 +889,15 @@ class MainActivity : ComponentActivity() {
         }
         playBtn = actionButton("▶ 播放") { onPlay() }
         actionRow.addView(playBtn, LinearLayout.LayoutParams(0, dp(52), 1f))
+        // 重新生成 sits beside the result-card play button (not a
+        // floating button): same script/voice/emotion/effect again
+        // (酒吧 music re-rolls every take).
+        regenBtn = actionButton("↻ 重新生成") {
+            if (!generating) onGenerate()
+        }
+        actionRow.addView(regenBtn, LinearLayout.LayoutParams(0, dp(52), 1f).apply {
+            leftMargin = dp(10)
+        })
         resultCard.addView(actionRow)
         resultCard.addView(label(
             "长文案会自动按句拆分生成再拼接。保存的音频是 MP3 格式，在「下载/X配音」文件夹。",
@@ -1419,35 +1425,6 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.BOTTOM or Gravity.START
             leftMargin = dp(18)
             bottomMargin = dp(96)
-        })
-
-        // 重新生成：smaller ↻ beside the play FAB, only after a
-        // successful generation. Regenerates with current script/
-        // voice/emotion/effect (酒吧 music re-rolls every take).
-        regenFab = Button(this).apply {
-            text = "↻"
-            textSize = 22f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(accentColor())
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(cardColor())
-                setStroke(dp(2), accentColor())
-            }
-            stateListAnimator = null
-            elevation = dp(8).toFloat()
-            contentDescription = "重新生成"
-            visibility = if (fabPlayReady && lastFile?.exists() == true) {
-                View.VISIBLE
-            } else View.GONE
-            setOnClickListener {
-                if (!generating) onGenerate()
-            }
-        }
-        root.addView(regenFab, FrameLayout.LayoutParams(dp(48), dp(48)).apply {
-            gravity = Gravity.BOTTOM or Gravity.START
-            leftMargin = dp(18 + 64 + 10)
-            bottomMargin = dp(96 + 8)
         })
 
         // ------------------------------------------------------ 液态玻璃 Dock
@@ -2327,8 +2304,169 @@ class MainActivity : ComponentActivity() {
      * Chinese digits inside Chinese text, English number words in
      * English text.
      */
+
+    /** True when the text contains hiragana/katakana. */
+    private fun hasKana(text: String): Boolean =
+        text.any { it in '\u3040'..'\u30ff' }
+
+    /**
+     * Japanese -> space-separated romaji syllables for the zh/en
+     * ZipVoice lexicon. Common kanji words map to kana first;
+     * remaining kanji in a kana sentence are left for the Chinese
+     * reading (approximate). Text without kana is returned as-is,
+     * so pure-Chinese/English scripts are untouched. Kanji-only
+     * Japanese cannot be told apart from Chinese and reads as
+     * Chinese — include kana for Japanese generation.
+     */
+    private fun japaneseToRomaji(text: String): String {
+        if (!hasKana(text)) return text
+        var t = text
+        // Common kanji words -> kana (longest first).
+        val words = listOf(
+            "ありがとう" to "ありがとう", "日本語" to "にほんご",
+            "こんにちは" to "こんにちは", "こんばんは" to "こんばんは",
+            "おはよう" to "おはよう", "さようなら" to "さようなら",
+            "すみません" to "すみません", "お願い" to "おねがい",
+            "今日" to "きょう", "明日" to "あした", "昨日" to "きのう",
+            "今年" to "ことし", "来年" to "らいねん", "去年" to "きょねん",
+            "日本" to "にほん", "東京" to "とうきょう", "大阪" to "おおさか",
+            "京都" to "きょうと", "先生" to "せんせい", "学生" to "がくせい",
+            "学校" to "がっこう", "電車" to "でんしゃ", "天気" to "てんき",
+            "友達" to "ともだち", "家族" to "かぞく", "仕事" to "しごと",
+            "会社" to "かいしゃ", "時間" to "じかん", "午前" to "ごぜん",
+            "午後" to "ごご", "朝" to "あさ", "夜" to "よる", "晩" to "ばん",
+            "昼" to "ひる", "今" to "いま", "何" to "なに", "誰" to "だれ",
+            "私" to "わたし", "僕" to "ぼく", "俺" to "おれ",
+            "君" to "きみ", "彼" to "かれ", "彼女" to "かのじょ",
+            "人" to "ひと", "男" to "おとこ", "女" to "おんな",
+            "子供" to "こども", "大人" to "おとな", "家" to "いえ",
+            "店" to "みせ", "駅" to "えき", "道" to "みち",
+            "山" to "やま", "川" to "かわ", "海" to "うみ",
+            "空" to "そら", "雨" to "あめ", "雪" to "ゆき",
+            "花" to "はな", "桜" to "さくら", "猫" to "ねこ",
+            "犬" to "いぬ", "鳥" to "とり", "魚" to "さかな",
+            "水" to "みず", "お茶" to "おちゃ", "酒" to "さけ",
+            "ご飯" to "ごはん", "本" to "ほん", "歌" to "うた",
+            "映画" to "えいが", "音楽" to "おんがく", "写真" to "しゃしん",
+            "言葉" to "ことば", "声" to "こえ", "心" to "こころ",
+            "夢" to "ゆめ", "愛" to "あい", "恋" to "こい",
+            "好き" to "すき", "大好き" to "だいすき", "元気" to "げんき",
+            "大丈夫" to "だいじょうぶ", "本当" to "ほんとう",
+            "一番" to "いちばん", "一緒" to "いっしょ",
+            "全部" to "ぜんぶ", "少し" to "すこし", "沢山" to "たくさん",
+            "早い" to "はやい", "遅い" to "おそい", "大きい" to "おおきい",
+            "小さい" to "ちいさい", "新しい" to "あたらしい",
+            "古い" to "ふるい", "暑い" to "あつい", "寒い" to "さむい",
+            "忙しい" to "いそがしい", "楽しい" to "たのしい",
+            "嬉しい" to "うれしい", "悲しい" to "かなしい",
+            "美味しい" to "おいしい", "可愛い" to "かわいい",
+            "綺麗" to "きれい", "有名" to "ゆうめい",
+            "行く" to "いく", "来る" to "くる", "帰る" to "かえる",
+            "見る" to "みる", "聞く" to "きく", "話す" to "はなす",
+            "言う" to "いう", "思う" to "おもう", "知る" to "しる",
+            "会う" to "あう", "買う" to "かう", "食べる" to "たべる",
+            "飲む" to "のむ", "寝る" to "ねる", "起きる" to "おきる",
+            "働く" to "はたらく", "遊ぶ" to "あそぶ", "笑う" to "わらう",
+            "泣く" to "なく", "歌う" to "うたう", "踊る" to "おどる",
+            "走る" to "はしる", "歩く" to "あるく", "止まる" to "とまる",
+            "始まる" to "はじまる", "終わる" to "おわる",
+            "頑張る" to "がんばる", "頑張って" to "がんばって",
+        ).sortedByDescending { it.first.length }
+        for ((kanji, kana) in words) t = t.replace(kanji, kana)
+        // Katakana -> hiragana for one table.
+        t = t.map { c ->
+            if (c in '\u30a1'..'\u30f6') (c.code - 0x60).toChar() else c
+        }.joinToString("")
+        // Mora table. Syllables missing from the English lexicon
+        // (ri/gi/za/zu/bu/pe/sho...) use near homophones that exist
+        // (ree/gee/zoo/boo/pay/show); palatalised mora split in two.
+        val mora = mapOf(
+            "あ" to "a", "い" to "i", "う" to "u", "え" to "e", "お" to "o",
+            "か" to "ka", "き" to "ki", "く" to "ku", "け" to "ke", "こ" to "ko",
+            "さ" to "sa", "し" to "shi", "す" to "su", "せ" to "se", "そ" to "so",
+            "た" to "ta", "ち" to "chi", "つ" to "tsu", "て" to "te", "と" to "to",
+            "な" to "na", "に" to "ni", "ぬ" to "nu", "ね" to "ne", "の" to "no",
+            "は" to "ha", "ひ" to "hi", "ふ" to "fu", "へ" to "he", "ほ" to "ho",
+            "ま" to "ma", "み" to "mi", "む" to "mu", "め" to "me", "も" to "mo",
+            "や" to "ya", "ゆ" to "yu", "よ" to "yo",
+            "ら" to "ra", "り" to "ree", "る" to "ru", "れ" to "re", "ろ" to "ro",
+            "わ" to "wa", "を" to "wo", "ん" to "n",
+            "が" to "ga", "ぎ" to "gee", "ぐ" to "gu", "げ" to "gay", "ご" to "go",
+            "ざ" to "sa", "じ" to "ji", "ず" to "zoo", "ぜ" to "ze", "ぞ" to "zoh",
+            "だ" to "da", "ぢ" to "ji", "づ" to "zoo", "で" to "de", "ど" to "do",
+            "ば" to "ba", "び" to "bi", "ぶ" to "boo", "べ" to "be", "ぼ" to "bo",
+            "ぱ" to "pa", "ぴ" to "pi", "ぷ" to "pu", "ぺ" to "pay", "ぽ" to "po",
+            "ぁ" to "a", "ぃ" to "i", "ぅ" to "u", "ぇ" to "e", "ぉ" to "o",
+            "ゃ" to "ya", "ゅ" to "yu", "ょ" to "yo", "ゎ" to "wa",
+            "きゃ" to "ki ya", "きゅ" to "ki yu", "きょ" to "ki yo",
+            "しゃ" to "sha", "しゅ" to "shu", "しょ" to "show",
+            "ちゃ" to "cha", "ちゅ" to "chu", "ちょ" to "cho",
+            "にゃ" to "ni ya", "にゅ" to "ni yu", "にょ" to "ni yo",
+            "ひゃ" to "hi ya", "ひゅ" to "hi yu", "ひょ" to "hi yo",
+            "みゃ" to "mi ya", "みゅ" to "mi yu", "みょ" to "mi yo",
+            "りゃ" to "ree ya", "りゅ" to "ree yu", "りょ" to "ree yo",
+            "ぎゃ" to "gee ya", "ぎゅ" to "gee yu", "ぎょ" to "gee yo",
+            "じゃ" to "ja", "じゅ" to "ju", "じょ" to "jo",
+            "びゃ" to "bi ya", "びゅ" to "bi yu", "びょ" to "bi yo",
+            "ぴゃ" to "pi ya", "ぴゅ" to "pi yu", "ぴょ" to "pi yo",
+        )
+        val out = StringBuilder()
+        var i = 0
+        var lastVowel: Char? = null
+        while (i < t.length) {
+            val two = if (i + 1 < t.length) t.substring(i, i + 2) else ""
+            val one = t.substring(i, i + 1)
+            when {
+                two in mora -> {
+                    out.append(' ').append(mora[two]).append(' ')
+                    lastVowel = mora[two]!!.last(); i += 2
+                }
+                one == "っ" -> {
+                    // Sokuon: geminate by repeating the next mora's
+                    // onset as its own beat (がっこう -> ga k ko u).
+                    val next = mora[t.substring(i + 1, minOf(i + 3, t.length))]
+                        ?: mora[t.substring(i + 1, minOf(i + 2, t.length))]
+                    val onset = next?.takeWhile { it !in "aiueo" }
+                    if (!onset.isNullOrEmpty()) {
+                        out.append(' ').append(onset).append(' ')
+                    }
+                    i++
+                }
+                one == "ー" -> {
+                    // Long vowel mark: repeat the vowel beat.
+                    if (lastVowel != null) {
+                        out.append(' ').append(lastVowel).append(' ')
+                    }
+                    i++
+                }
+                one in mora -> {
+                    out.append(' ').append(mora[one]).append(' ')
+                    lastVowel = mora[one]!!.last(); i++
+                }
+                one == "、" -> { out.append(", "); i++ }
+                one == "。" -> { out.append(". "); i++ }
+                one == "！" -> { out.append("! "); i++ }
+                one == "？" -> { out.append("? "); i++ }
+                one == "・" || one == "〜" || one == "~" -> {
+                    out.append(' '); i++
+                }
+                else -> { out.append(one); i++ }
+            }
+        }
+        return out.toString().replace(Regex("\\s+"), " ").trim()
+    }
+
     private fun normalizeForTts(text: String): String {
-        var t = text.replace(Regex("\\s+"), " ").trim()
+        // Japanese: ZipVoice is zh/en only, kana has no pronunciation
+        // in the lexicon and collapses to noise. Convert kana to
+        // space-separated romaji syllables (each syllable is an
+        // English-lexicon entry; whole romaji words are unknown and
+        // get dropped — measured on CPU 2026-12-21: syllable-spaced
+        // こんにちは… back-transcribes recognisably, word romaji
+        // collapsed to 0.8s). Approximate Japanese reading, not
+        // native pitch accent.
+        var t = japaneseToRomaji(text)
+        t = t.replace(Regex("\\s+"), " ").trim()
         val hasCjk = t.any { it in '\u4e00'..'\u9fff' }
         t = Regex("\\d+(\\.\\d+)?").replace(t) { m ->
             val num = m.value
@@ -3248,7 +3386,6 @@ class MainActivity : ComponentActivity() {
             if (::playBtn.isInitialized) playBtn.text = "▶ 播放"
         }
         fabPlayReady = false
-        regenFab?.visibility = View.GONE
         generateFab?.apply {
             setText("🎙")
             contentDescription = "生成配音"
@@ -3259,18 +3396,14 @@ class MainActivity : ComponentActivity() {
 
     private fun setFabPlayReady() {
         fabPlayReady = true
-        regenFab?.apply {
-            visibility = if (currentPage == 0) View.VISIBLE else View.GONE
-            isEnabled = true
-            setAlpha(1f)
-        }
+        regenBtn?.apply { isEnabled = true; alpha = 1f }
         generateFab?.apply {
             setText("▶")
             contentDescription = "播放配音，长按下载"
             isEnabled = true
             setAlpha(1f)
         }
-        toast("生成好了，点 ▶ 播放，长按下载，↻ 重新生成")
+        toast("生成好了，点 ▶ 播放，长按下载")
     }
 
     /** Keep the floating button + result-card button in sync. */
@@ -3330,7 +3463,7 @@ class MainActivity : ComponentActivity() {
         // play/share are disabled so they cannot grab the half-written
         // last.mp3 or queue behind this generation with a stale name.
         generateFab?.apply { isEnabled = true; setAlpha(0.6f); setText("◌") }
-        regenFab?.apply { isEnabled = false; setAlpha(0.45f) }
+        regenBtn?.apply { isEnabled = false; alpha = 0.45f }
         if (::playBtn.isInitialized) { playBtn.isEnabled = false; playBtn.alpha = 0.45f }
         if (::shareIconBtn.isInitialized) {
             shareIconBtn.isEnabled = false; shareIconBtn.alpha = 0.45f
@@ -3378,7 +3511,7 @@ class MainActivity : ComponentActivity() {
                                     .coerceIn(0.5f, 1.6f),
                                 referenceAudio = ref,
                                 referenceSampleRate = 24000,
-                                referenceText = voice.referenceText,
+                                referenceText = japaneseToRomaji(voice.referenceText),
                                 numSteps = steps,
                             )
                             val audio = engine.generateWithConfig(
@@ -3436,6 +3569,7 @@ class MainActivity : ComponentActivity() {
                 val took = (System.currentTimeMillis() - started) / 1000
                 runOnUiThread {
                     playBtn.isEnabled = true; playBtn.alpha = 1f
+                    regenBtn?.apply { isEnabled = true; alpha = 1f }
                     shareIconBtn.isEnabled = true; shareIconBtn.alpha = 1f
                     // Edited/switched during generation: this audio is
                     // the old script/settings. Keep 🎙 so the next tap
@@ -3443,7 +3577,7 @@ class MainActivity : ComponentActivity() {
                     // (named from generatedScript, so no mismatch).
                     if (genDirty) {
                         fabPlayReady = false
-                        regenFab?.visibility = View.GONE
+                        regenBtn?.apply { isEnabled = true; alpha = 1f }
                         generateFab?.apply {
                             setText("🎙"); isEnabled = true; setAlpha(1f)
                             contentDescription = "生成配音"
@@ -3470,7 +3604,6 @@ class MainActivity : ComponentActivity() {
                 generationBusy = false
                 runOnUiThread {
                     if (!fabPlayReady) {
-                        regenFab?.visibility = View.GONE
                         // Direct restore (resetFabToGenerate would see
                         // generating=false now, but keep it explicit).
                         generateFab?.apply {
@@ -3482,6 +3615,10 @@ class MainActivity : ComponentActivity() {
                     if (::playBtn.isInitialized) {
                         playBtn.isEnabled = hasFile
                         playBtn.alpha = if (hasFile) 1f else 0.45f
+                    }
+                    regenBtn?.apply {
+                        isEnabled = hasFile
+                        alpha = if (hasFile) 1f else 0.45f
                     }
                     if (::shareIconBtn.isInitialized) {
                         shareIconBtn.isEnabled = hasFile
@@ -3676,7 +3813,32 @@ class MainActivity : ComponentActivity() {
                     statusView.text = "$msg（点这里取消）"
                 }
             }
-            heard to null
+            // Paraformer is Chinese-only: Japanese speech comes
+            // back empty or as a few garbled characters. Fall back
+            // to the multilingual SenseVoice model (downloaded
+            // once, ~239MB) and prefer its result when it looks
+            // like real speech (kana, or clearly longer).
+            val durationSec = (wav.length() / 48000.0).coerceAtLeast(1.0)
+            val suspicious = heard.isBlank() ||
+                heard.length < durationSec * 1.0
+            if (!suspicious) return heard to null
+            try {
+                val multi = Asr.transcribeMultilingual(
+                    this, wav,
+                    isCancelled = { cancelCloneDownload },
+                ) { msg ->
+                    runOnUiThread {
+                        statusView.text = "$msg（点这里取消）"
+                    }
+                }
+                if (multi.isNotBlank() &&
+                    (hasKana(multi) || multi.length > heard.length)) {
+                    multi to null
+                } else heard to null
+            } catch (e: Exception) {
+                if (heard.isNotBlank()) heard to null
+                else "" to (e.message ?: "识别失败")
+            }
         } catch (e: Exception) {
             "" to (e.message ?: "识别失败")
         } finally {
@@ -4421,6 +4583,51 @@ class MainActivity : ComponentActivity() {
         content.addView(nameInput, LinearLayout.LayoutParams(-1, -2))
         content.addView(label("参考文字（识别结果）", 13f, color = subColor()).apply { setPadding(0, dp(16), 0, dp(8)) })
         content.addView(textInput, LinearLayout.LayoutParams(-1, -2))
+        // Explicit multilingual re-transcribe for Japanese/Korean/
+        // English voices the Chinese model garbles. Downloads the
+        // SenseVoice model once (~239MB, mirror + SHA-256 check).
+        val multiBtn = label("日语/多语言重新识别", 14f, bold = true, color = green).apply {
+            setPadding(0, dp(10), 0, 0)
+            isClickable = true
+        }
+        multiBtn.setOnClickListener {
+            if (multiBtn.tag == "busy") {
+                cancelCloneDownload = true
+                multiBtn.text = "正在取消…"
+                return@setOnClickListener
+            }
+            multiBtn.tag = "busy"
+            cancelCloneDownload = false
+            multiBtn.text = "正在识别…（点这里取消）"
+            Thread {
+                try {
+                    val heard = Asr.transcribeMultilingual(
+                        this, wav,
+                        isCancelled = { cancelCloneDownload },
+                    ) { msg ->
+                        runOnUiThread { multiBtn.text = "$msg（点这里取消）" }
+                    }
+                    runOnUiThread {
+                        multiBtn.tag = null
+                        multiBtn.text = "日语/多语言重新识别"
+                        if (heard.isNotBlank()) {
+                            textInput.setText(heard)
+                            chosenEmotion = analyzeEmotion(wav, heard)
+                            emotionLabel.text =
+                                "分析情绪：$chosenEmotion（点按可改）"
+                            toast("多语言识别完成")
+                        } else toast("多语言识别没听清，可手动填参考文字")
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        multiBtn.tag = null
+                        multiBtn.text = "日语/多语言重新识别"
+                        toast(e.message ?: "多语言识别失败")
+                    }
+                }
+            }.start()
+        }
+        content.addView(multiBtn)
         lateinit var dialog: android.app.Dialog
         content.addView(Button(this).apply {
             text = "添加并使用这个音色"

@@ -27,7 +27,7 @@
         </activity>
         <provider
             android:name=".UpdateFileProvider"
-            android:authorities="com.bodle.voice.fileprovider"
+            android:authorities="x.yy.py.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true" />
     </application>

@@ -268,7 +268,7 @@ class ShareIconView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         // 24x24 unit space, centred with padding.
-        val s = minOf(width, height) / 30f
+        val s = minOf(width, height) / 40f
         canvas.save()
         canvas.translate(width / 2f, height / 2f)
         canvas.scale(s, s)
