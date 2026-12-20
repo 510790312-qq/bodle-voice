@@ -1586,8 +1586,7 @@ class MainActivity : ComponentActivity() {
             val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
             if (json.optBoolean("draft") || json.optBoolean("prerelease")) return null
             val tag = json.optString("tag_name").trim()
-            val version = tag.removePrefix("v").removePrefix("V")
-            if (version.isEmpty()) return null
+            val version = extractVersion(tag) ?: return null
             val assets = json.optJSONArray("assets") ?: return null
             var best: JSONObject? = null
             for (i in 0 until assets.length()) {
@@ -1637,8 +1636,8 @@ class MainActivity : ComponentActivity() {
         try {
             val location = conn.getHeaderField("Location") ?: return null
             val tag = location.substringAfterLast("/tag/").trim()
-            val version = tag.removePrefix("v").removePrefix("V")
-            if (version.isEmpty() || version == location) return null
+            if (tag == location) return null
+            val version = extractVersion(tag) ?: return null
             val apkName = when {
                 BuildConfig.MINI -> "BodleVoice-v$version-mini.apk"
                 BuildConfig.LITE -> "BodleVoice-v$version-lite.apk"
@@ -1650,7 +1649,7 @@ class MainActivity : ComponentActivity() {
                 notes = "",
                 apkName = apkName,
                 downloadUrl = "https://github.com/510790312-qq/bodle-voice" +
-                    "/releases/download/v$version/$apkName",
+                    "/releases/download/$tag/$apkName",
                 sizeBytes = -1L,
                 sha256 = null,
             )
@@ -1661,8 +1660,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Tags look like x-v1.1.2 (new package) or v1.3.15 (old). */
+    private fun extractVersion(tag: String): String? =
+        Regex("""\d+\.\d+\.\d+""").find(tag)?.value
+
     private fun compareVersions(a: String, b: String): Int {
-        fun parts(v: String) = v.substringBefore('-').split('.')
+        fun parts(v: String) = (extractVersion(v) ?: v.substringBefore('-')).split('.')
             .map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
         val pa = parts(a)
         val pb = parts(b)
