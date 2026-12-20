@@ -22,8 +22,8 @@ jobs:
         run: bash scripts/fetch-assets.sh
       - name: Ensure ja-model-v1 release
         env:
-            GH_TOKEN: ${{ github.token }}
-          run: bash scripts/ci-ja-model.sh
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci-ja-model.sh
         - name: Ensure model-v1 release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
