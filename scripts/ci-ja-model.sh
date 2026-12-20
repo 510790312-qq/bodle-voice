@@ -19,7 +19,14 @@ if [ "${FORCE_JA_MODEL:-0}" != "1" ] &&
 fi
 
 python3 -m pip install --quiet --upgrade pip
-# Genie-TTS converter (pinned; pulls torch CPU + onnx etc.)
+# PyTorch CPU first: genie-tts does NOT depend on torch, and its
+# convert_to_onnx() silently returns (exit 0, no tts_models) when torch
+# is missing. Pinned to the version verified locally with
+# genie-tts 2.0.2 on Python 3.12; CPU wheel index avoids CUDA deps.
+python3 -m pip install --quiet "torch==2.16.0" \
+  --index-url https://download.pytorch.org/whl/cpu
+python3 -c "import torch; print('torch', torch.__version__)"
+# Genie-TTS converter (pinned).
 python3 -m pip install --quiet "genie-tts==2.0.2" onnx numpy huggingface_hub
 
 # Official GPT-SoVITS base weights (MIT). Conversion loads pickle
@@ -50,15 +57,40 @@ test -d "$GENIE_DATA_DIR/chinese-hubert-base"
 test -f "$GENIE_DATA_DIR/speaker_encoder.onnx"
 
 # Convert base weights to ONNX (Genie layout, fp16 bins).
-python3 - <<'PY'
-import os, genie_tts as genie
+test -s "$WORK/base/s1v3.ckpt"
+test -s "$WORK/base/v2Pro/s2Gv2ProPlus.pth"
+python3 -u - <<'PY'
+import os, sys
+import torch  # fail loud here, not inside genie's silent return
+print("converting with torch", torch.__version__)
+import genie_tts as genie
 work = os.environ.get("JA_MODEL_WORK", "/tmp/ja-model-ci")
+out = os.path.join(work, "tts_models")
 genie.convert_to_onnx(
     torch_pth_path=os.path.join(work, "base/v2Pro/s2Gv2ProPlus.pth"),
     torch_ckpt_path=os.path.join(work, "base/s1v3.ckpt"),
-    output_dir=os.path.join(work, "tts_models"),
+    output_dir=out,
 )
+# convert_to_onnx returns None and swallows a missing-torch error, so
+# verify the expected outputs explicitly and fail the job if absent.
+expected = [
+    "t2s_encoder_fp32.onnx", "t2s_encoder_fp32.bin",
+    "t2s_first_stage_decoder_fp32.onnx",
+    "t2s_stage_decoder_fp32.onnx", "t2s_shared_fp16.bin",
+    "vits_fp32.onnx", "vits_fp16.bin",
+    "prompt_encoder_fp32.onnx", "prompt_encoder_fp16.bin",
+]
+missing = [f for f in expected
+           if not os.path.getsize(os.path.join(out, f))
+           if os.path.isfile(os.path.join(out, f))]
+missing += [f for f in expected
+            if not os.path.isfile(os.path.join(out, f))]
+if missing:
+    sys.exit(f"ERROR: conversion produced no/incomplete tts_models, "
+             f"missing or empty: {sorted(set(missing))}")
+print("tts_models OK:", sorted(os.listdir(out)))
 PY
+ls -lh "$WORK/tts_models"
 
 # ORT JNI lib (arm64) from onnxruntime-android AAR on Maven.
 curl -L --fail -o "$WORK/onnxruntime-android.aar" \
