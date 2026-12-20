@@ -65,15 +65,15 @@ jobs:
           RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
           VERSION=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
-          TAG="v$VERSION"
-          APK_NAME="BodleVoice-$TAG.apk"
-          LITE_APK_NAME="BodleVoice-$TAG-lite.apk"
-          MINI_APK_NAME="BodleVoice-$TAG-mini.apk"
+          TAG="x-v$VERSION"
+          APK_NAME="BodleVoice-v$VERSION.apk"
+          LITE_APK_NAME="BodleVoice-v$VERSION-lite.apk"
+          MINI_APK_NAME="BodleVoice-v$VERSION-mini.apk"
           cp app/build/outputs/apk/full/release/app-full-release.apk "$APK_NAME"
           cp app/build/outputs/apk/lite/release/app-lite-release.apk "$LITE_APK_NAME"
           cp app/build/outputs/apk/mini/release/app-mini-release.apk "$MINI_APK_NAME"
           cat > /tmp/release-notes.md <<EOF
-          ## Bodle 配音 $TAG
+          ## X配音 v$VERSION
 
           安卓离线声音克隆配音 App，输入文字即可生成配音。
 
@@ -103,7 +103,7 @@ jobs:
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_NAME" "$LITE_APK_NAME" "$MINI_APK_NAME" --clobber
-            gh release edit "$TAG" --title "Bodle 配音 $TAG" --notes-file /tmp/release-notes.md --draft=false --prerelease=false
+            gh release edit "$TAG" --title "X配音 v$VERSION" --notes-file /tmp/release-notes.md --draft=false --prerelease=false --latest
           else
-            gh release create "$TAG" "$APK_NAME" "$LITE_APK_NAME" "$MINI_APK_NAME" --target main --title "Bodle 配音 $TAG" --notes-file /tmp/release-notes.md
+            gh release create "$TAG" "$APK_NAME" "$LITE_APK_NAME" "$MINI_APK_NAME" --target main --title "X配音 v$VERSION" --notes-file /tmp/release-notes.md --latest
           fi
