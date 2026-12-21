@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build + publish the ja-model-v1 release pack in CI.
+# Build + publish the ja-model-v2 release pack in CI.
 # See scripts/ja-model-workflow.md for the workflow wrapper.
 # Idempotent: exits 0 without rebuilding if the release exists
 # (set FORCE_JA_MODEL=1 to rebuild and clobber assets).
@@ -7,7 +7,7 @@
 set -euo pipefail
 
 REPO="${GITHUB_REPOSITORY:-510790312-qq/bodle-voice}"
-TAG="ja-model-v1"
+TAG="ja-model-v2"
 WORK="${JA_MODEL_WORK:-/tmp/ja-model-ci}"
 STAGING="$WORK/staging"
 mkdir -p "$WORK" "$STAGING"
@@ -92,14 +92,17 @@ print("tts_models OK:", sorted(os.listdir(out)))
 PY
 ls -lh "$WORK/tts_models"
 
-# ORT JNI lib (arm64) from onnxruntime-android AAR on Maven.
+# ORT core + JNI libs (arm64) from onnxruntime-android AAR on
+# Maven. The pack carries its own 1.28.0 core: binding JNI to
+# sherpa's 1.28.2 core fails dlopen (OrtGetApiBase version need
+# VERS_1.28.0 vs exported VERS_1.28.2). make-ja-model.py renames
+# SONAME/NEEDED to libort-ja-core.so for coexistence.
 curl -L --fail -o "$WORK/onnxruntime-android.aar" \
   https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.28.0/onnxruntime-android-1.28.0.aar
 unzip -o -j "$WORK/onnxruntime-android.aar" \
+  'jni/arm64-v8a/libonnxruntime.so' \
   'jni/arm64-v8a/libonnxruntime4j_jni.so' -d "$WORK"
-# JNI 1.28.0 needs VERS_1.28.0 but sherpa core exports VERS_1.28.2;
-# rewrite the version-need string (app also patches at load time).
-python3 -c "d=open('$WORK/libonnxruntime4j_jni.so','rb').read(); open('$WORK/libonnxruntime4j_jni.so','wb').write(d.replace(b'VERS_1.28.0', b'VERS_1.28.2'))"
+ls -lh "$WORK"/libonnxruntime*.so
 
 # Assemble pack + ja_manifest.json (models map + files hashes).
 python3 scripts/make-ja-model.py \
@@ -107,6 +110,7 @@ python3 scripts/make-ja-model.py \
   --hubert-dir "$WORK/GenieData/chinese-hubert-base" \
   --speaker "$WORK/GenieData/speaker_encoder.onnx" \
   --ort-jni "$WORK/libonnxruntime4j_jni.so" \
+  --ort-core "$WORK/libonnxruntime.so" \
   --out "$STAGING"
 
 ls -lh "$STAGING"
@@ -116,7 +120,7 @@ if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
 else
   gh release create "$TAG" "$STAGING"/* --repo "$REPO" \
     --latest=false \
-    --title "X配音 日语克隆模型 ja-model-v1" \
+    --title "X配音 日语克隆模型 ja-model-v2" \
     --notes "GPT-SoVITS v2ProPlus 日语克隆模型包，App 首次日语生成时自动下载。ja_manifest.json 为文件清单与校验。"
 fi
-echo "ja-model-v1 published"
+echo "ja-model-v2 published"

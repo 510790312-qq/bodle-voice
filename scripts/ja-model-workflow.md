@@ -1,6 +1,6 @@
-# ja-model-v1 CI 托管规格
+# ja-model-v2 CI 托管规格
 
-日语模型包约 590MB，浏览器上传不可行，改由 CI 转换生成。
+日语模型包约 620MB，浏览器上传不可行，改由 CI 转换生成。
 App 端（JaModel.kt）先下 `ja_manifest.json`，按其中 `files`
 清单（name/size/sha256）校验其余文件，所以 CI 转换出的哈希
 不必与本地构建一致；清单拿不到时才用 App 内硬编码兜底。
@@ -11,7 +11,7 @@ App 端（JaModel.kt）先下 `ja_manifest.json`，按其中 `files`
 构建 APK 之前（或独立 job），加：
 
 ```yaml
-      - name: Ensure ja-model-v1 release
+      - name: Ensure ja-model-v2 release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/ci-ja-model.sh
@@ -22,14 +22,14 @@ App 端（JaModel.kt）先下 `ja_manifest.json`，按其中 `files`
 - workflow 已有 `permissions: contents: write`（建 Release 需要）。
 - runner 自带 python3 / curl / unzip / gh；脚本自己 pip 装
   `genie-tts==2.0.2`（含 torch CPU，首次约几分钟）。
-- 脚本幂等：`ja-model-v1` Release 已存在就直接跳过，不重复
+- 脚本幂等：`ja-model-v2` Release 已存在就直接跳过，不重复
   转换；要重建时手动跑并设 `FORCE_JA_MODEL=1`（资产 --clobber）。
 - 磁盘：底座权重约 355MB + GenieData 约 370MB + staging
-  约 590MB，GitHub runner 默认空间够。
+  约 620MB，GitHub runner 默认空间够。
 
 ## 脚本流程（scripts/ci-ja-model.sh）
 
-1. 若 `ja-model-v1` 已存在且未 FORCE，退出。
+1. 若 `ja-model-v2` 已存在且未 FORCE，退出。
 2. pip 装 Genie-TTS 2.0.2 + onnx/numpy/huggingface_hub。
 3. 下载官方底座权重：HF `lj1995/GPT-SoVITS` 的 `s1v3.ckpt`
    与 `v2Pro/s2Gv2ProPlus.pth`；HF `High-Logic/Genie` 的
@@ -41,7 +41,7 @@ App 端（JaModel.kt）先下 `ja_manifest.json`，按其中 `files`
    `libonnxruntime4j_jni.so`。
 6. `scripts/make-ja-model.py` 组包到 staging，生成
    `ja_manifest.json`（`models` 外部权重布局 + `files` 清单）。
-7. `gh release create ja-model-v1 --latest=false` 上传 staging
+7. `gh release create ja-model-v2 --latest=false` 上传 staging
    全部文件；已存在则 `gh release upload --clobber`。
 
 ## 资产清单（staging，共 15 个文件）

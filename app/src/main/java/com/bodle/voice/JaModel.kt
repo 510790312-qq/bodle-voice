@@ -6,8 +6,8 @@ import java.io.File
 import java.security.MessageDigest
 
 /**
- * GPT-SoVITS Japanese model pack (~604MB), downloaded once on
- * first Japanese generation from the fixed `ja-model-v1` release
+ * GPT-SoVITS Japanese model pack (~620MB), downloaded once on
+ * first Japanese generation from the fixed `ja-model-v2` release
  * into filesDir/ja-model. Same pattern as EngineLibs / ZipVoice
  * model: mirror prefix, multi-thread Downloader via injected
  * lambda, per-file size+SHA-256, .part + rename, mirror failure
@@ -25,7 +25,7 @@ import java.security.MessageDigest
 object JaModel {
     private const val BASE_URL =
         "https://github.com/510790312-qq/bodle-voice" +
-            "/releases/download/ja-model-v1/"
+            "/releases/download/ja-model-v2/"
 
     data class Entry(val name: String, val size: Long, val sha256: String)
 
@@ -59,8 +59,13 @@ object JaModel {
             "12ce244dfb23e2c30cdc0a3d14b14d87dcf321e24e58a44c64c76c072fa434f1"),
         Entry("speaker_encoder_fp16.bin", 91514718L,
             "ff24b84a1e9d7de89b4755ff3d92d50f3f0c3c4b4fbf11e5eb8245778e788666"),
+        // ORT 1.28.0 core+JNI from onnxruntime-android AAR, SONAME/
+        // NEEDED renamed libonnxruntime.so -> libort-ja-core.so at
+        // pack time so it coexists with sherpa's 1.28.2 core.
+        Entry("libonnxruntime.so", 28637280L,
+            "124de2729b33e2137a477e46e6a2aebfd8b3593cbcecbaaf10ef7751e7397ff7"),
         Entry("libonnxruntime4j_jni.so", 111648L,
-            "99db53ca399095cfa17f3f40924b1012a0ff5846c32198e8cef01dd8480f6b45"),
+            "63a9057e136593b950e83c971eee2c948ac0668e4870926cc817bf04039e0d90"),
     )
 
 

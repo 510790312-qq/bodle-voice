@@ -30,8 +30,8 @@ import kotlin.math.sqrt
  * first_stage_decoder -> stage_decoder loop (sampling lives inside
  * the ONNX graphs, stop_condition_tensor ends it) -> vits @32kHz.
  *
- * Models (~604MB) download once on first Japanese generation from
- * the ja-model-v1 release into filesDir/ja-model; see JaModel.
+ * Models (~620MB) download once on first Japanese generation from
+ * the ja-model-v2 release into filesDir/ja-model; see JaModel.
  * Weights ship as fp16 external-data bins (Genie layout: proto
  * offsets are in fp32 byte space); sessions are created with
  * addExternalInitializers after fp16->fp32 conversion per tensor,
@@ -45,15 +45,16 @@ import kotlin.math.sqrt
  *
  * Native lib: ORT Java classes come from a patched
  * onnxruntime-android 1.28.0 AAR (loadLibrary neutralized, no .so
- * in any APK). libonnxruntime4j_jni.so (111KB) downloads with the
- * model pack and is loaded by path; it binds to the
- * libonnxruntime.so already loaded for sherpa-onnx (1.28.2 core,
- * same SONAME) — caller must ensureEngineLibs()/load sherpa first
- * on mini, and on full/lite the bundled sherpa .so is in the APK
- * native dir but NOT yet loaded, so JaEngine loads it by name
- * first (loadLibrary works there), then the downloaded JNI lib by
- * absolute path from codeCacheDir.
- */
+ * in any APK). The model pack carries its OWN ORT 1.28.0 core
+ * libonnxruntime.so (28.6MB) + libonnxruntime4j_jni.so, with
+ * SONAME/NEEDED renamed to libort-ja-core.so (equal length,
+ * patched at pack time and re-checked at load) so it coexists
+ * with sherpa-onnx's bundled 1.28.2 core of the same original
+ * SONAME regardless of load order. Binding the JNI lib to
+ * sherpa's core failed: JNI needs OrtGetApiBase@VERS_1.28.0,
+ * sherpa exports @@VERS_1.28.2, and rewriting the version-need
+ * string alone breaks its version hash (dlopen: cannot locate
+ * symbol OrtGetApiBase, seen on device 2026-12-21). */
 object JaEngine {
     private var env: OrtEnvironment? = null
     @Volatile private var jniLoaded = false
@@ -78,53 +79,54 @@ object JaEngine {
     @Synchronized
     private fun loadJni(context: Context, modelDir: File) {
         if (jniLoaded) return
-        // Core libonnxruntime.so: mini already loaded it by path via
-        // EngineLibs; full/lite load the bundled one by name. If it
-        // is already loaded this is a no-op / harmless.
-        try {
-            System.loadLibrary("onnxruntime")
-        } catch (e: UnsatisfiedLinkError) {
-            // Mini: already loaded by absolute path, loadLibrary by
-            // name cannot find it — that is expected, not an error.
-            if (!BuildConfig.MINI) throw e
+        val loadDir = File(context.codeCacheDir, "ja-engine")
+            .apply { mkdirs() }
+        // Own ORT 1.28.0 core first, under its renamed SONAME, then
+        // the matching JNI lib whose NEEDED points at that name.
+        val core = stageLib(context, File(modelDir, "libonnxruntime.so"),
+            File(loadDir, "libort-ja-core.so"))
+        System.load(core.absolutePath)
+        val jni = stageLib(context,
+            File(modelDir, "libonnxruntime4j_jni.so"),
+            File(loadDir, "libonnxruntime4j_jni.so"))
+        System.load(jni.absolutePath)
+        jniLoaded = true
+    }
+
+    /**
+     * Copy [store] to [dest] in codeCacheDir (W^X), rewriting any
+     * remaining "libonnxruntime.so" SONAME/NEEDED string to the
+     * equal-length "libort-ja-core.so" (pack already patched; this
+     * is belt-and-braces and a no-op then). Refreshes when the
+     * stored file size changes (new model pack).
+     */
+    private fun stageLib(context: Context, store: File, dest: File): File {
+        if (!store.exists()) {
+            throw IllegalStateException(
+                "日语模型包缺少 ${store.name}，请重新生成下载")
         }
-        val store = File(modelDir, "libonnxruntime4j_jni.so")
-        val loadDir = File(context.codeCacheDir, "ja-engine").apply { mkdirs() }
-        val loadFile = File(loadDir, store.name)
-        // The downloaded JNI lib (onnxruntime-android 1.28.0, the
-        // newest on Maven) requires symbol version VERS_1.28.0,
-        // but sherpa-onnx bundles core 1.28.2 exporting only
-        // VERS_1.28.2, so dlopen failed with UnsatisfiedLinkError
-        // (an Error, uncaught -> crash on first Japanese use).
-        // The ORT C API is version-negotiated (GetApi(28)), so
-        // rewriting the version-need string to 1.28.2 is safe;
-        // verified the string occurs exactly once in the .so.
-        val patched = File(loadDir, "libonnxruntime4j_jni-patched.so")
-        if (!patched.exists() || patched.length() != store.length()) {
+        if (!dest.exists() || dest.length() != store.length()) {
             val bytes = store.readBytes()
-            val from = "VERS_1.28.0".toByteArray(Charsets.US_ASCII)
-            val to = "VERS_1.28.2".toByteArray(Charsets.US_ASCII)
+            val from = "libonnxruntime.so".toByteArray(Charsets.US_ASCII)
+            val to = "libort-ja-core.so".toByteArray(Charsets.US_ASCII)
             var hits = 0
             for (i in 0..bytes.size - from.size) {
                 var match = true
                 for (j in from.indices) {
                     if (bytes[i + j] != from[j]) { match = false; break }
                 }
-                if (match) {
-                    to.copyInto(bytes, i); hits++
-                }
+                if (match) { to.copyInto(bytes, i); hits++ }
             }
-            log(context, "jni version patch hits=$hits")
-            val tmp = File(loadDir, patched.name + ".tmp")
+            log(context, "stage ${dest.name} soname patch hits=$hits")
+            val tmp = File(dest.parentFile, dest.name + ".tmp")
             tmp.writeBytes(bytes)
-            if (patched.exists()) patched.delete()
-            if (!tmp.renameTo(patched)) {
-                tmp.copyTo(patched, overwrite = true); tmp.delete()
+            if (dest.exists()) dest.delete()
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true); tmp.delete()
             }
         }
-        patched.setReadable(true, false)
-        System.load(patched.absolutePath)
-        jniLoaded = true
+        dest.setReadable(true, false)
+        return dest
     }
 
     // ------------------------------------------------------------ sessions

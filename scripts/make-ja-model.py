@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the ja-model-v1 release pack for GPT-SoVITS Japanese clone.
+"""Build the ja-model-v2 release pack for GPT-SoVITS Japanese clone.
 
 Inputs (already converted on desktop / in CI):
   --tts-models DIR   Genie convert_to_onnx output for official base
@@ -11,6 +11,10 @@ Inputs (already converted on desktop / in CI):
   --speaker FILE     speaker_encoder.onnx (fp32, GenieData)
   --ort-jni FILE     libonnxruntime4j_jni.so arm64 from
                      onnxruntime-android 1.28.0 AAR
+  --ort-core FILE    libonnxruntime.so arm64 from the same AAR
+                     (own ORT core; SONAME/NEEDED renamed to
+                     libort-ja-core.so so it coexists with
+                     sherpa-onnx's bundled 1.28.2 core)
   --out DIR          staging dir for release assets
 
 Outputs: all model files + ja_manifest.json (external-initializer
@@ -25,7 +29,7 @@ CI hosting plan (workflow, not in repo checkout): a manual
 workflow_dispatch job installs python + Genie-TTS (pip, pinned),
 downloads official GPT-SoVITS base weights + GenieData hubert/
 speaker from HuggingFace, runs Genie convert_to_onnx, runs this
-script, then `gh release create ja-model-v1 --latest=false` with
+script, then `gh release create ja-model-v2 --latest=false` with
 the staging files (or `gh release upload --clobber` if it exists).
 Conversion of .ckpt/.pth loads pickle weights: only from the
 official GPT-SoVITS release, in CI, never on device.
@@ -105,6 +109,7 @@ def main():
     ap.add_argument("--hubert-dir", required=True)
     ap.add_argument("--speaker", required=True)
     ap.add_argument("--ort-jni", required=True)
+    ap.add_argument("--ort-core", required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -120,8 +125,17 @@ def main():
         args.speaker,
         os.path.join(args.out, "speaker_encoder.onnx"),
         os.path.join(args.out, "speaker_encoder_fp16.bin"))
-    shutil.copy(args.ort_jni,
-                os.path.join(args.out, "libonnxruntime4j_jni.so"))
+    # Own ORT core + JNI, SONAME/NEEDED renamed (equal length) so
+    # the pair loads independently of sherpa's 1.28.2 core, whose
+    # OrtGetApiBase@@VERS_1.28.2 cannot satisfy the JNI lib's
+    # VERS_1.28.0 need (device dlopen failure 2026-12-21).
+    for src, name in ((args.ort_core, "libonnxruntime.so"),
+                      (args.ort_jni, "libonnxruntime4j_jni.so")):
+        data = open(src, "rb").read()
+        assert data.count(b"libonnxruntime.so") == 1, name
+        data = data.replace(b"libonnxruntime.so", b"libort-ja-core.so")
+        with open(os.path.join(args.out, name), "wb") as f:
+            f.write(data)
 
     manifest = {"models": {}}
     for onnx_name, (bin_name, dtype) in MODEL_BINS.items():
