@@ -5,12 +5,7 @@ import ai.onnxruntime.OnnxTensorLike
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
-import org.json.JSONObject
 import java.io.File
-import java.io.RandomAccessFile
-import java.nio.channels.FileChannel
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
 import kotlin.math.PI
@@ -30,18 +25,21 @@ import kotlin.math.sqrt
  * first_stage_decoder -> stage_decoder loop (sampling lives inside
  * the ONNX graphs, stop_condition_tensor ends it) -> vits @32kHz.
  *
- * Models (~620MB) download once on first Japanese generation from
- * the ja-model-v2 release into filesDir/ja-model; see JaModel.
- * Weights ship as fp16 external-data bins (Genie layout: proto
- * offsets are in fp32 byte space); sessions are created with
- * addExternalInitializers after fp16->fp32 conversion per tensor,
- * described by ja_manifest.json in the model pack.
+ * Models (~462MB) download once on first Japanese generation from
+ * the ja-model-v3 release into filesDir/ja-model; see JaModel.
+ * v3 ships ready-to-load graphs (dynamic-int8 MatMul models,
+ * fp16+Cast Conv models, external .data files) and sessions are
+ * created straight from path. v2 expanded fp16 bins to fp32 Java
+ * direct buffers for addExternalInitializers and ORT copied them
+ * again -- hubert alone peaked at 1161MB RSS on desktop and
+ * phones OOMed (2026-12-21). No Java-side weight handling now.
  *
  * Memory discipline (K60): sessions are loaded one stage at a time
- * and closed before the next, because the two t2s decoders share a
- * 153MB fp16 bin (306MB as fp32) and must not be resident together
- * with hubert/speaker/vits. Reference features are cached per
+ * and closed before the next. Reference features are cached per
  * voice so repeat generations skip hubert/speaker/prompt_encoder.
+ * Cross-language: a Chinese reference transcript (no kana) uses
+ * Chinese pinyin phonemes as the prompt (ZhG2p, lexicon-based);
+ * GPT-SoVITS supports zh prompt + ja target.
  *
  * Native lib: ORT Java classes come from a patched
  * onnxruntime-android 1.28.0 AAR (loadLibrary neutralized, no .so
@@ -133,33 +131,20 @@ object JaEngine {
 
     private class LoadedSession(
         val session: OrtSession,
-        val keepAlive: List<OnnxTensor>,
     ) : AutoCloseable {
         override fun close() {
             try { session.close() } catch (e: Exception) {}
-            for (t in keepAlive) try { t.close() } catch (e: Exception) {}
-            // Direct buffers are freed by the cleaner on GC; hint
-            // now so the next stage's 300MB+ allocation reuses the
-            // address space instead of stacking on top.
+            // Hint GC so the next stage reuses address space
+            // instead of stacking on top of freed activations.
             System.gc()
         }
     }
 
-    private var manifest: JSONObject? = null
-
-    private fun manifest(modelDir: File): JSONObject {
-        manifest?.let { return it }
-        val m = JSONObject(File(modelDir, "ja_manifest.json").readText())
-        manifest = m
-        return m
-    }
-
     /**
-     * Create a session for [onnxName], injecting external weights
-     * from its fp16/fp32 bin per ja_manifest.json.
-     * Manifest entry: {"bin": "...", "bin_dtype": "fp16"|"fp32",
-     * "tensors": [[name, offset, length, [dims...]], ...]} where
-     * offset/length are fp32 byte space (Genie layout).
+     * Create a session for [onnxName] straight from its file in
+     * the model pack (external .data sits beside it). No
+     * addExternalInitializers: that path triple-copied weights
+     * and OOMed phones on v2.
      */
     private fun loadSession(
         env: OrtEnvironment, modelDir: File, onnxName: String,
@@ -170,8 +155,8 @@ object JaEngine {
             setIntraOpNumThreads(2)
             setInterOpNumThreads(1)
             setOptimizationLevel(
-                // Graph optimizations copy/fold fp32 weights and
-                // raise peak RSS; weights are already external.
+                // Graph optimizations copy/fold weights (and would
+                // materialize fp32 copies of fp16-Cast weights).
                 OrtSession.SessionOptions.OptLevel.NO_OPT)
             setMemoryPatternOptimization(false)
             // Desktop prototype OOMed with the CPU mem arena on.
@@ -179,125 +164,9 @@ object JaEngine {
                 addConfigEntry("session.enable_cpu_mem_arena", "0")
             } catch (e: Exception) {}
         }
-        val keepAlive = ArrayList<OnnxTensor>()
-        val entry = manifest(modelDir).optJSONObject("models")
-            ?.optJSONObject(onnxName)
-        if (entry != null) {
-            val binFile = File(modelDir, entry.getString("bin"))
-            // Memory-map the weight bin instead of readBytes():
-            // hubert bin is 180MB and t2s_shared 147MB; holding the
-            // bytes plus fp32 copies on the Java heap OOMed phones.
-            val channel = RandomAccessFile(binFile, "r").channel
-            val binMap = channel.map(
-                FileChannel.MapMode.READ_ONLY, 0, binFile.length())
-                .order(ByteOrder.LITTLE_ENDIAN)
-            val fp16 = entry.optString("bin_dtype", "fp16") == "fp16"
-            // One ShortBuffer view for the whole bin, reused for
-            // every tensor (absolute gets below).
-            val shorts = if (fp16) binMap.duplicate()
-                .order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                else null
-            val tensors = entry.getJSONArray("tensors")
-            val external = HashMap<String, OnnxTensorLike>()
-            // ONE direct buffer for all fp32 weights of this
-            // session (sliced per tensor) instead of hundreds of
-            // allocateDirect calls: less fragmentation and direct
-            // -memory accounting overhead at the 360MB hubert peak.
-            var totalElems = 0L
-            for (i in 0 until tensors.length()) {
-                totalElems += tensors.getJSONArray(i).getLong(2) / 4
-            }
-            val weightBuf = ByteBuffer
-                .allocateDirect((totalElems * 4).toInt())
-                .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-            var weightPos = 0
-            for (i in 0 until tensors.length()) {
-                val t = tensors.getJSONArray(i)
-                val name = t.getString(0)
-                val offset = t.getLong(1)
-                val length = t.getLong(2)
-                val dimsJson = t.getJSONArray(3)
-                val dims = LongArray(dimsJson.length()) {
-                    dimsJson.getLong(it)
-                }
-                require(offset >= 0 && length >= 0 &&
-                    offset % 4L == 0L && length % 4L == 0L) {
-                    "bad manifest tensor $name offset=$offset length=$length"
-                }
-                val countLong = length / 4
-                var dimCount = 1L
-                for (d in dims) dimCount *= d
-                require(dimCount == countLong) {
-                    "manifest tensor $name dims ${dims.contentToString()} " +
-                        "!= $countLong elements"
-                }
-                val count = countLong.toInt()
-                // Slice of the single session weight buffer.
-                val buf = weightBuf.duplicate()
-                buf.position(weightPos)
-                buf.limit(weightPos + count)
-                val slice = buf.slice()
-                weightPos += count
-                if (fp16) {
-                    // offset/length are fp32 byte space. In the fp16
-                    // file the tensor starts at byte offset/2, i.e.
-                    // short index offset/4. (offset/2 as a short
-                    // index reads twice too far and runs off the end
-                    // of the bin: index=94370816 on hubert.)
-                    val start = (offset / 4).toInt()
-                    val shortBuf = shorts!!
-                    require(start >= 0 && count >= 0 &&
-                        start.toLong() + count <= shortBuf.limit()) {
-                        "manifest tensor $name short range " +
-                            "[$start, ${start.toLong() + count}) exceeds " +
-                            "bin limit ${shortBuf.limit()}"
-                    }
-                    for (j in 0 until count) {
-                        slice.put(j, halfToFloat(
-                            shortBuf.get(start + j).toInt() and 0xFFFF))
-                    }
-                } else {
-                    require(offset + length <= binMap.limit()) {
-                        "manifest tensor $name byte range " +
-                            "[$offset, ${offset + length}) exceeds " +
-                            "bin limit ${binMap.limit()}"
-                    }
-                    val src = binMap.duplicate()
-                        .order(ByteOrder.LITTLE_ENDIAN)
-                    src.position(offset.toInt())
-                    src.limit((offset + length).toInt())
-                    slice.put(src.asFloatBuffer())
-                }
-                slice.rewind()
-                val tensor = OnnxTensor.createTensor(env, slice, dims)
-                external[name] = tensor
-                keepAlive.add(tensor)
-            }
-            try { channel.close() } catch (e: Exception) {}
-            opts.addExternalInitializers(external)
-        }
         val session = env.createSession(
             File(modelDir, onnxName).absolutePath, opts)
-        return LoadedSession(session, keepAlive)
-    }
-
-    private fun halfToFloat(bits: Int): Float {
-        val sign = (bits shr 15) and 1
-        val exp = (bits shr 10) and 0x1F
-        val frac = bits and 0x3FF
-        val v = when {
-            exp == 0 -> frac / 1024f * 0.00006097555f // 2^-14 subnormal
-            exp == 31 -> if (frac == 0) Float.POSITIVE_INFINITY
-                else Float.NaN
-            else -> {
-                var f = 1f + frac / 1024f
-                var e = exp - 15
-                while (e > 0) { f *= 2f; e-- }
-                while (e < 0) { f /= 2f; e++ }
-                f
-            }
-        }
-        return if (sign == 1) -v else v
+        return LoadedSession(session)
     }
 
     // ------------------------------------------------------------ tensors
@@ -574,7 +443,8 @@ object JaEngine {
     ): FloatArray {
         val env = environment(context, modelDir)
         val ref = referenceFeatures(
-            env, modelDir, ref24k, spacedKanaRef, voiceKey, onStatus)
+            context, env, modelDir, ref24k, spacedKanaRef, voiceKey,
+            onStatus)
 
         // Genie prepends 。 to avoid dropping the first sentence.
         val textPhonemes = JaG2p.phonemeIds("。$spacedKanaText")
@@ -595,7 +465,7 @@ object JaEngine {
             throw IllegalStateException("日语生成失败，请重试")
         }
 
-        loadSession(env, modelDir, "vits_fp32.onnx").use { loaded ->
+        loadSession(env, modelDir, "vits_f16c.onnx").use { loaded ->
             val inputs = mapOf(
                 "text_seq" to longTensor(
                     env, textPhonemes,
@@ -617,6 +487,7 @@ object JaEngine {
     }
 
     private fun referenceFeatures(
+        context: Context,
         env: OrtEnvironment, modelDir: File, ref24k: FloatArray,
         spacedKanaRef: String, voiceKey: String,
         onStatus: (String) -> Unit,
@@ -625,14 +496,31 @@ object JaEngine {
         refCache?.let { if (it.key == key) return it }
         onStatus("正在分析参考声音（日语克隆）…")
         val (ref32, ref16) = prepareReference(ref24k)
-        val refPhonemes = JaG2p.phonemeIds(spacedKanaRef)
+        // Cross-language prompt: kana reference -> Japanese
+        // phonemes; Chinese reference (no kana) -> pinyin
+        // phonemes via the ZipVoice lexicon. GPT-SoVITS supports
+        // zh prompt + ja target, so Chinese voices are not
+        // blocked from Japanese generation.
+        val hasKana = spacedKanaRef.any { it in '\u3040'..'\u30ff' }
+        var refPhonemes = if (hasKana) {
+            JaG2p.phonemeIds(spacedKanaRef)
+        } else {
+            ZhG2p.phonemeIds(context, spacedKanaRef)
+        }
         if (refPhonemes.isEmpty()) {
             throw IllegalStateException(
-                "这个音色的参考文字没有假名，日语克隆需要日语参考文字")
+                "参考文字无法识别读音，请把参考文字改成实际说的话再试")
+        }
+        // Reference audio is trimmed to ~4s; a full-length
+        // transcript mismatches it and leaks prompt text into
+        // the output (measured desktop: 90 zh phones -> leakage
+        // prefix). Cap prompt phonemes to the trimmed length.
+        if (refPhonemes.size > 48) {
+            refPhonemes = refPhonemes.copyOf(48)
         }
         // hubert ssl_content [1,768,T]
         val ssl: FloatArray; val sslLen: Int
-        loadSession(env, modelDir, "chinese-hubert-base.onnx").use { loaded ->
+        loadSession(env, modelDir, "hubert_q8.onnx").use { loaded ->
             val input = floatTensor(
                 env, ref16, longArrayOf(1, ref16.size.toLong()))
             loaded.session.run(mapOf("input_values" to input)).use { r ->
@@ -643,7 +531,7 @@ object JaEngine {
         }
         // speaker_encoder sv_emb [1,20480]
         val svEmb: FloatArray
-        loadSession(env, modelDir, "speaker_encoder.onnx").use { loaded ->
+        loadSession(env, modelDir, "speaker_f16c.onnx").use { loaded ->
             val input = floatTensor(
                 env, ref16, longArrayOf(1, ref16.size.toLong()))
             loaded.session.run(mapOf("waveform" to input)).use { r ->
@@ -653,7 +541,7 @@ object JaEngine {
         }
         // prompt_encoder ge / ge_advanced
         val ge: FloatArray; val geAdvanced: FloatArray
-        loadSession(env, modelDir, "prompt_encoder_fp32.onnx").use { loaded ->
+        loadSession(env, modelDir, "prompt_q8.onnx").use { loaded ->
             val inputs = mapOf(
                 "ref_audio" to floatTensor(
                     env, ref32, longArrayOf(1, ref32.size.toLong())),
@@ -677,7 +565,7 @@ object JaEngine {
     ): LongArray {
         // Encoder
         val x: FloatArray; val xLen: Int; val prompts: LongArray
-        loadSession(env, modelDir, "t2s_encoder_fp32.onnx").use { loaded ->
+        loadSession(env, modelDir, "t2s_enc_q8.onnx").use { loaded ->
             val inputs = mapOf(
                 "ref_seq" to longTensor(
                     env, ref.refPhonemes,
@@ -708,7 +596,7 @@ object JaEngine {
         var yEmb: FloatArray
         var kv: List<FloatArray>
         var kvLen: Int
-        loadSession(env, modelDir, "t2s_first_stage_decoder_fp32.onnx")
+        loadSession(env, modelDir, "t2s_first_q8.onnx")
             .use { loaded ->
                 val inputs = mapOf(
                     "x" to floatTensor(
@@ -726,7 +614,7 @@ object JaEngine {
             }
 
         // Stage decoder loop (sampling inside the graph).
-        loadSession(env, modelDir, "t2s_stage_decoder_fp32.onnx")
+        loadSession(env, modelDir, "t2s_stage_q8.onnx")
             .use { loaded ->
                 val inputNames = loaded.session.inputNames.toList()
                 var idx = 0

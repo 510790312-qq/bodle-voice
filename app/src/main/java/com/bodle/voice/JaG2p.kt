@@ -154,3 +154,171 @@ object JaG2p {
         return cleaned.toLongArray()
     }
 }
+
+/**
+ * Chinese pinyin G2P for GPT-SoVITS cross-language prompts:
+ * Chinese reference transcript (no kana) + Japanese target text.
+ *
+ * Reuses the shipped ZipVoice lexicon (assets/model/lexicon.txt):
+ * single-char entries are "initial0 finalTone" (or " finalTone"
+ * for zero-initial), which map onto GPT-SoVITS v2 pinyin symbols
+ * with opencpop rules (zh/ch/sh/r+i -> ir, z/c/s+i -> i0,
+ * ue -> ve, y+u/un/uan/ian/ie -> v/vn/van/En/E, zero-initial ->
+ * AA/EE/OO). Validated offline against all 20924 single-char
+ * lexicon entries: every mapping lands on a real symbol id.
+ * No tone sandhi / neutral-tone correction (prompt only; the
+ * desktop cross-language sample generated recognisable Japanese
+ * with a small leakage prefix when transcript >> trimmed audio,
+ * hence the caller's 48-phoneme cap).
+ */
+object ZhG2p {
+    // Pinyin initial -> symbol id (Genie SymbolsV2).
+    private val INITIAL_ID = mapOf(
+        "AA" to 5, "EE" to 33, "OO" to 66,
+        "b" to 122, "c" to 124, "ch" to 125, "d" to 127,
+        "f" to 155, "g" to 156, "h" to 158, "j" to 221,
+        "k" to 222, "l" to 224, "m" to 225, "n" to 227,
+        "p" to 245, "q" to 247, "r" to 248, "s" to 250,
+        "sh" to 251, "t" to 252, "w" to 316, "x" to 317,
+        "y" to 318, "z" to 319, "zh" to 320,
+    )
+
+    // Final base -> ids for tones 1..5.
+    private val FINAL_ID = mapOf(
+        "E" to intArrayOf(28, 29, 30, 31, 32),
+        "En" to intArrayOf(44, 45, 46, 47, 48),
+        "a" to intArrayOf(97, 98, 99, 100, 101),
+        "ai" to intArrayOf(102, 103, 104, 105, 106),
+        "an" to intArrayOf(107, 108, 109, 110, 111),
+        "ang" to intArrayOf(112, 113, 114, 115, 116),
+        "ao" to intArrayOf(117, 118, 119, 120, 121),
+        "e" to intArrayOf(130, 131, 132, 133, 134),
+        "ei" to intArrayOf(135, 136, 137, 138, 139),
+        "en" to intArrayOf(140, 141, 142, 143, 144),
+        "eng" to intArrayOf(145, 146, 147, 148, 149),
+        "er" to intArrayOf(150, 151, 152, 153, 154),
+        "i" to intArrayOf(166, 167, 168, 169, 170),
+        "i0" to intArrayOf(161, 162, 163, 164, 165),
+        "ia" to intArrayOf(171, 172, 173, 174, 175),
+        "ian" to intArrayOf(176, 177, 178, 179, 180),
+        "iang" to intArrayOf(181, 182, 183, 184, 185),
+        "iao" to intArrayOf(186, 187, 188, 189, 190),
+        "ie" to intArrayOf(191, 192, 193, 194, 195),
+        "in" to intArrayOf(196, 197, 198, 199, 200),
+        "ing" to intArrayOf(201, 202, 203, 204, 205),
+        "iong" to intArrayOf(206, 207, 208, 209, 210),
+        "ir" to intArrayOf(211, 212, 213, 214, 215),
+        "iu" to intArrayOf(216, 217, 218, 219, 220),
+        "o" to intArrayOf(230, 231, 232, 233, 234),
+        "ong" to intArrayOf(235, 236, 237, 238, 239),
+        "ou" to intArrayOf(240, 241, 242, 243, 244),
+        "u" to intArrayOf(255, 256, 257, 258, 259),
+        "ua" to intArrayOf(260, 261, 262, 263, 264),
+        "uai" to intArrayOf(265, 266, 267, 268, 269),
+        "uan" to intArrayOf(270, 271, 272, 273, 274),
+        "uang" to intArrayOf(275, 276, 277, 278, 279),
+        "ui" to intArrayOf(280, 281, 282, 283, 284),
+        "un" to intArrayOf(285, 286, 287, 288, 289),
+        "uo" to intArrayOf(290, 291, 292, 293, 294),
+        "v" to intArrayOf(296, 297, 298, 299, 300),
+        "van" to intArrayOf(301, 302, 303, 304, 305),
+        "ve" to intArrayOf(306, 307, 308, 309, 310),
+        "vn" to intArrayOf(311, 312, 313, 314, 315),
+    )
+
+    @Volatile private var lexicon: Map<Char, Pair<String, String>>? = null
+
+    private fun lexicon(context: android.content.Context):
+            Map<Char, Pair<String, String>> {
+        lexicon?.let { return it }
+        val map = HashMap<Char, Pair<String, String>>(22000)
+        try {
+            context.assets.open("model/lexicon.txt")
+                .bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    for (line in lines) {
+                        if (line.length < 3) continue
+                        val c = line[0]
+                        if (c !in '\u4e00'..'\u9fff' || line[1] != ' ') {
+                            continue
+                        }
+                        if (map.containsKey(c)) continue
+                        val parts = line.substring(2).split(' ')
+                        when (parts.size) {
+                            1 -> map[c] = "" to parts[0]
+                            2 -> map[c] = parts[0] to parts[1]
+                        }
+                    }
+                }
+        } catch (e: Exception) {
+            // No lexicon: caller gets empty phonemes and prompts
+            // the user to fix the reference text.
+        }
+        lexicon = map
+        return map
+    }
+
+    fun phonemeIds(
+        context: android.content.Context, text: String,
+    ): LongArray {
+        val lex = lexicon(context)
+        if (lex.isEmpty()) return LongArray(0)
+        val digits = mapOf(
+            '0' to '零', '1' to '一', '2' to '二', '3' to '三',
+            '4' to '四', '5' to '五', '6' to '六', '7' to '七',
+            '8' to '八', '9' to '九')
+        val out = ArrayList<Long>()
+        for (raw in text) {
+            val c = digits[raw] ?: raw
+            when (c) {
+                '，', '、', ',' -> { out.add(1L); continue }
+                '。', '.' -> { out.add(3L); continue }
+                '！', '!' -> { out.add(0L); continue }
+                '？', '?' -> { out.add(4L); continue }
+            }
+            val (init0, finalTone) = lex[c] ?: continue
+            if (finalTone.isEmpty() ||
+                !finalTone.last().isDigit()) continue
+            val tone = finalTone.last() - '1'
+            if (tone !in 0..4) continue
+            var base = finalTone.dropLast(1)
+            var initial = init0.removeSuffix("0")
+            if (initial.isEmpty()) {
+                initial = when (base.firstOrNull()) {
+                    'a' -> "AA"; 'e' -> "EE"; else -> "OO"
+                }
+            }
+            base = when {
+                base == "i" && initial in
+                    setOf("zh", "ch", "sh", "r") -> "ir"
+                base == "i" && initial in
+                    setOf("z", "c", "s") -> "i0"
+                base == "ue" -> "ve"
+                initial == "y" && base == "u" -> "v"
+                initial == "y" && base == "un" -> "vn"
+                initial == "y" && base == "uan" -> "van"
+                initial == "y" && base == "ian" -> "En"
+                initial == "y" && base == "ie" -> "E"
+                base == "n" || base == "m" -> "en"
+                base == "ng" -> "eng"
+                else -> base
+            }
+            val initId = INITIAL_ID[initial] ?: continue
+            val finalId = FINAL_ID[base]?.get(tone) ?: continue
+            out.add(initId.toLong())
+            out.add(finalId.toLong())
+        }
+        // Collapse repeated punctuation, drop leading punctuation.
+        val cleaned = ArrayList<Long>()
+        for (id in out) {
+            val isPunct = id == 0L || id == 1L || id == 3L || id == 4L
+            if (isPunct && (cleaned.isEmpty() ||
+                    cleaned.last() in longArrayOf(0, 1, 3, 4))) continue
+            cleaned.add(id)
+        }
+        // Punctuation-only is not a usable prompt.
+        if (cleaned.all { it == 0L || it == 1L || it == 3L || it == 4L }) {
+            return LongArray(0)
+        }
+        return cleaned.toLongArray()
+    }
+}

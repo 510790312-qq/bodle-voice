@@ -6,8 +6,8 @@ import java.io.File
 import java.security.MessageDigest
 
 /**
- * GPT-SoVITS Japanese model pack (~620MB), downloaded once on
- * first Japanese generation from the fixed `ja-model-v2` release
+ * GPT-SoVITS Japanese model pack (~462MB), downloaded once on
+ * first Japanese generation from the fixed `ja-model-v3` release
  * into filesDir/ja-model. Same pattern as EngineLibs / ZipVoice
  * model: mirror prefix, multi-thread Downloader via injected
  * lambda, per-file size+SHA-256, .part + rename, mirror failure
@@ -25,49 +25,65 @@ import java.security.MessageDigest
 object JaModel {
     private const val BASE_URL =
         "https://github.com/510790312-qq/bodle-voice" +
-            "/releases/download/ja-model-v2/"
+            "/releases/download/ja-model-v3/"
 
     data class Entry(val name: String, val size: Long, val sha256: String)
 
     private const val MANIFEST_NAME = "ja_manifest.json"
 
     // Fallback only (local-build hashes); manifest wins when present.
+    // v3: int8 MatMul models + fp16-Cast Conv models, external
+    // .data files, loaded by path (v2 fp16-bin expansion OOMed).
     private val FALLBACK = listOf(
-        Entry("t2s_encoder_fp32.onnx", 14568L,
-            "f6eb1acd47c8e6d36b777886981a49122e8e070a5eb9888d458fb188dc139f75"),
-        Entry("t2s_encoder_fp32.bin", 11465732L,
-            "26f9894d6d713513516d34e3a20e4a9487b11784c2e17e3177aeb5b8c4e9fb1e"),
-        Entry("t2s_first_stage_decoder_fp32.onnx", 416803L,
-            "868f395999508905128c5325c5db4f4b37b2e70e04d6e2719fec64cbb60ee7f9"),
-        Entry("t2s_stage_decoder_fp32.onnx", 417625L,
-            "3f02881c517423deb610f86d5441bd9825937c5069f3887cacefa1e9dc403b0d"),
-        Entry("t2s_shared_fp16.bin", 153413634L,
-            "52350b81f9a3fbaa0f707c6c45af85f0edec6ec64231440ea75f9b049bffdabd"),
-        Entry("vits_fp32.onnx", 1611210L,
-            "2f918e08a1bfecc568de4cc5dc96135cb8baf37a07f4eb4ec9258a4854fcd3f3"),
-        Entry("vits_fp16.bin", 124345856L,
-            "ed4eeaf2b97eeb8779ea07fb704c93f0b55c70f5b345d9dfbeed0f2813ba086d"),
-        Entry("prompt_encoder_fp32.onnx", 44464L,
-            "c4a3d8c1e385a17aecb7bd9c5ede5707ba390f85c3eb49b388deeaaaf53d2748"),
-        Entry("prompt_encoder_fp16.bin", 44262912L,
-            "3647875f33deff144581647b0684da4361e5b747395c2639bca9d72e63006e8a"),
-        Entry("chinese-hubert-base.onnx", 237741L,
-            "f517f4270ed864fd84594662838c581b63ff4178f73572882e3737c4dacd68ac"),
-        Entry("chinese-hubert-base_weights_fp16.bin", 188741632L,
-            "83abf6483f49d51fa4da5634c7131a2670f01da96b94263cafdb564d24e92cea"),
-        Entry("speaker_encoder.onnx", 1845365L,
-            "12ce244dfb23e2c30cdc0a3d14b14d87dcf321e24e58a44c64c76c072fa434f1"),
-        Entry("speaker_encoder_fp16.bin", 91514718L,
-            "ff24b84a1e9d7de89b4755ff3d92d50f3f0c3c4b4fbf11e5eb8245778e788666"),
-        // ORT 1.28.0 core+JNI from onnxruntime-android AAR, SONAME/
-        // NEEDED renamed libonnxruntime.so -> libort-ja-core.so at
-        // pack time so it coexists with sherpa's 1.28.2 core.
+        Entry("hubert_q8.onnx", 414337L,
+            "326bf2ce87792165d92df5b9dc17dccb982a15cbbf74caa04e3869982582ef5c"),
+        Entry("hubert_q8.onnx.data", 121503744L,
+            "8dcfd9973c2f4cb5bdd284158d13f488772a20aa060bcea5fda6088b727c8898"),
         Entry("libonnxruntime.so", 28637280L,
             "124de2729b33e2137a477e46e6a2aebfd8b3593cbcecbaaf10ef7751e7397ff7"),
         Entry("libonnxruntime4j_jni.so", 111648L,
             "63a9057e136593b950e83c971eee2c948ac0668e4870926cc817bf04039e0d90"),
+        Entry("prompt_q8.onnx", 59110L,
+            "d3094537d2b54e00fd975256c657250471613634353cb797826925ba937ac0fc"),
+        Entry("prompt_q8.onnx.data", 23134208L,
+            "6cb60ce6000fa6956cf6c34d6515e0a5c7f9f0546adfaf264e77ba8a05b0d9ad"),
+        Entry("speaker_f16c.onnx", 2038119L,
+            "735a4333655d572de1468ea27b2f81e515ed724df0af6232f79221f586a164d5"),
+        Entry("speaker_f16c.onnx.data", 91491296L,
+            "e41abd673ea687ba655e5f2c509102b1f9e7077026962a150f0ce5dfb3d4fa9b"),
+        Entry("t2s_enc_q8.onnx", 20957L,
+            "edbb949b5aef6806c0e38a17598df08b854c8a346d7b9a7d22f0a6234f1847d7"),
+        Entry("t2s_enc_q8.onnx.data", 10680320L,
+            "4bbcb350919438f052d669af2153d8643b0080fd44a64744348d73e0a9aa84b9"),
+        Entry("t2s_first_q8.onnx", 688397L,
+            "6548067a29116c516fdcab87be948be3ac34f3dd362008b98fc26eed08276a3f"),
+        Entry("t2s_shared_q8.data", 78761472L,
+            "025f45ff4eb3ec34adc8a6d0391715232e19837cf49ca5fa73064bbe3b14342d"),
+        Entry("t2s_stage_q8.onnx", 691620L,
+            "0b587b64b98e9c8d05d0989fe5d3a0aa46ff0aa98f674032c3546c8495338ace"),
+        Entry("vits_f16c.onnx", 1792248L,
+            "7b5337113c641e6e5a2f69fc19b611bb274a5c67cf72f6bfed694cbf6e537e83"),
+        Entry("vits_f16c.onnx.data", 124414208L,
+            "88247222a82ba66b39ae31b8c13cc50b85b84e2f806c159dd616d58dbdbce012"),
     )
 
+    // v2 pack files: deleted once v3 is ready (frees ~617MB).
+    private val OLD_PACK_FILES = listOf(
+        "t2s_encoder_fp32.onnx", "t2s_encoder_fp32.bin",
+        "t2s_first_stage_decoder_fp32.onnx",
+        "t2s_stage_decoder_fp32.onnx", "t2s_shared_fp16.bin",
+        "vits_fp32.onnx", "vits_fp16.bin",
+        "prompt_encoder_fp32.onnx", "prompt_encoder_fp16.bin",
+        "chinese-hubert-base.onnx",
+        "chinese-hubert-base_weights_fp16.bin",
+        "speaker_encoder.onnx", "speaker_encoder_fp16.bin",
+    )
+
+    private fun cleanupOldPack(d: File) {
+        for (name in OLD_PACK_FILES) {
+            try { File(d, name).delete() } catch (e: Exception) {}
+        }
+    }
 
     fun dir(context: Context): File =
         File(context.filesDir, "ja-model").apply { mkdirs() }
@@ -194,7 +210,7 @@ object JaModel {
                 val f = File(d, e.name)
                 if (sha256(f) != e.sha256) { f.delete(); ok = false }
             }
-            if (ok) { verified = true; return d }
+            if (ok) { verified = true; cleanupOldPack(d); return d }
         }
 
         // Manifest first: CI-built pack hashes are authoritative.
@@ -257,6 +273,7 @@ object JaModel {
             done += e.size
         }
         verified = true
+        cleanupOldPack(d)
         onStatus("日语模型下载好了，正在加载…")
         return d
     }

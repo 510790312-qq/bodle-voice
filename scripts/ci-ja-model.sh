@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build + publish the ja-model-v2 release pack in CI.
+# Build + publish the ja-model-v3 release pack in CI.
 # See scripts/ja-model-workflow.md for the workflow wrapper.
 # Idempotent: exits 0 without rebuilding if the release exists
 # (set FORCE_JA_MODEL=1 to rebuild and clobber assets).
@@ -7,7 +7,7 @@
 set -euo pipefail
 
 REPO="${GITHUB_REPOSITORY:-510790312-qq/bodle-voice}"
-TAG="ja-model-v2"
+TAG="ja-model-v3"
 WORK="${JA_MODEL_WORK:-/tmp/ja-model-ci}"
 STAGING="$WORK/staging"
 mkdir -p "$WORK" "$STAGING"
@@ -27,7 +27,7 @@ python3 -m pip install --quiet "torch==2.16.0" \
   --index-url https://download.pytorch.org/whl/cpu
 python3 -c "import torch; print('torch', torch.__version__)"
 # Genie-TTS converter (pinned).
-python3 -m pip install --quiet "genie-tts==2.0.2" onnx numpy huggingface_hub
+python3 -m pip install --quiet "genie-tts==2.0.2" onnx numpy huggingface_hub onnxruntime==1.22.1
 
 # Official GPT-SoVITS base weights (MIT). Conversion loads pickle
 # weights: official release only, in CI, never on device.
@@ -104,7 +104,7 @@ unzip -o -j "$WORK/onnxruntime-android.aar" \
   'jni/arm64-v8a/libonnxruntime4j_jni.so' -d "$WORK"
 ls -lh "$WORK"/libonnxruntime*.so
 
-# Assemble pack + ja_manifest.json (models map + files hashes).
+# Assemble v3 pack (int8/fp16-cast graphs) + ja_manifest.json.
 python3 scripts/make-ja-model.py \
   --tts-models "$WORK/tts_models" \
   --hubert-dir "$WORK/GenieData/chinese-hubert-base" \
@@ -120,7 +120,7 @@ if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
 else
   gh release create "$TAG" "$STAGING"/* --repo "$REPO" \
     --latest=false \
-    --title "X配音 日语克隆模型 ja-model-v2" \
+    --title "X配音 日语克隆模型 ja-model-v3" \
     --notes "GPT-SoVITS v2ProPlus 日语克隆模型包，App 首次日语生成时自动下载。ja_manifest.json 为文件清单与校验。"
 fi
-echo "ja-model-v2 published"
+echo "ja-model-v3 published"

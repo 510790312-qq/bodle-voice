@@ -2215,7 +2215,7 @@ class MainActivity : ComponentActivity() {
         setStatus("模型下载好了，正在加载…")
     }
 
-    /** Japanese clone model pack (~620MB) on first Japanese use. */
+    /** Japanese clone model pack (~462MB, ja-model-v3) on first Japanese use. */
     private fun ensureJaModel(): File {
         val mirror = prefs().getString("update_mirror", "")?.trim() ?: ""
         downloadingModel = true
