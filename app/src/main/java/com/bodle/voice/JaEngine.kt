@@ -185,6 +185,11 @@ object JaEngine {
                 FileChannel.MapMode.READ_ONLY, 0, binFile.length())
                 .order(ByteOrder.LITTLE_ENDIAN)
             val fp16 = entry.optString("bin_dtype", "fp16") == "fp16"
+            // One ShortBuffer view for the whole bin, reused for
+            // every tensor (absolute gets below).
+            val shorts = if (fp16) binMap.duplicate()
+                .order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                else null
             val tensors = entry.getJSONArray("tensors")
             val external = HashMap<String, OnnxTensorLike>()
             for (i in 0 until tensors.length()) {
@@ -196,20 +201,46 @@ object JaEngine {
                 val dims = LongArray(dimsJson.length()) {
                     dimsJson.getLong(it)
                 }
-                val count = (length / 4).toInt()
+                require(offset >= 0 && length >= 0 &&
+                    offset % 4L == 0L && length % 4L == 0L) {
+                    "bad manifest tensor $name offset=$offset length=$length"
+                }
+                val countLong = length / 4
+                var dimCount = 1L
+                for (d in dims) dimCount *= d
+                require(dimCount == countLong) {
+                    "manifest tensor $name dims ${dims.contentToString()} " +
+                        "!= $countLong elements"
+                }
+                val count = countLong.toInt()
                 // Direct buffer: fp32 weights live in native memory,
                 // not the capped Java heap.
                 val buf = ByteBuffer.allocateDirect(count * 4)
                     .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
                 if (fp16) {
-                    val start = (offset / 2).toInt()
-                    val shorts = binMap.duplicate()
-                        .order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                    // offset/length are fp32 byte space. In the fp16
+                    // file the tensor starts at byte offset/2, i.e.
+                    // short index offset/4. (offset/2 as a short
+                    // index reads twice too far and runs off the end
+                    // of the bin: index=94370816 on hubert.)
+                    val start = (offset / 4).toInt()
+                    val shortBuf = shorts!!
+                    require(start >= 0 && count >= 0 &&
+                        start.toLong() + count <= shortBuf.limit()) {
+                        "manifest tensor $name short range " +
+                            "[$start, ${start.toLong() + count}) exceeds " +
+                            "bin limit ${shortBuf.limit()}"
+                    }
                     for (j in 0 until count) {
                         buf.put(j, halfToFloat(
-                            shorts.get(start + j).toInt() and 0xFFFF))
+                            shortBuf.get(start + j).toInt() and 0xFFFF))
                     }
                 } else {
+                    require(offset + length <= binMap.limit()) {
+                        "manifest tensor $name byte range " +
+                            "[$offset, ${offset + length}) exceeds " +
+                            "bin limit ${binMap.limit()}"
+                    }
                     val slice = binMap.duplicate()
                         .order(ByteOrder.LITTLE_ENDIAN)
                     slice.position(offset.toInt())
