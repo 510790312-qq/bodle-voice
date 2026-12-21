@@ -3806,7 +3806,17 @@ class MainActivity : ComponentActivity() {
                 // download; mixed scripts fetch both packs.
                 if (hasZipVoice) ensureModelDownloaded()
                 val jaDir = if (hasJapanese) ensureJaModel() else null
-                val engine = if (hasZipVoice) ensureEngine() else null
+                if (hasJapanese) {
+                    // Free ZipVoice + ASR sessions before the
+                    // Japanese model loads: together they held
+                    // several hundred MB and OOMed generation.
+                    // ZipVoice reloads lazily for mixed scripts.
+                    try { tts?.release() } catch (e: Exception) {}
+                    tts = null
+                    Asr.release()
+                    System.gc()
+                }
+                var engine: OfflineTts? = null
                 val ref = readReferenceWav(voice.assetPath)
                 val all = ArrayList<Float>()
                 var sampleRate = 24000
@@ -3861,6 +3871,7 @@ class MainActivity : ComponentActivity() {
                                         japaneseToRomaji(voice.referenceText),
                                     numSteps = steps,
                                 )
+                                if (engine == null) engine = ensureEngine()
                                 val audio = engine!!.generateWithConfig(
                                     emotionText(
                                         job.text, job.emotion,

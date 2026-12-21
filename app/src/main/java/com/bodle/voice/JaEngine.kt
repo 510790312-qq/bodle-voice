@@ -138,6 +138,10 @@ object JaEngine {
         override fun close() {
             try { session.close() } catch (e: Exception) {}
             for (t in keepAlive) try { t.close() } catch (e: Exception) {}
+            // Direct buffers are freed by the cleaner on GC; hint
+            // now so the next stage's 300MB+ allocation reuses the
+            // address space instead of stacking on top.
+            System.gc()
         }
     }
 
@@ -161,11 +165,14 @@ object JaEngine {
         env: OrtEnvironment, modelDir: File, onnxName: String,
     ): LoadedSession {
         val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(
-                Runtime.getRuntime().availableProcessors().coerceIn(2, 4))
+            // 2 threads: fewer per-thread arenas/activations;
+            // generation is memory-bound, not thread-bound here.
+            setIntraOpNumThreads(2)
             setInterOpNumThreads(1)
             setOptimizationLevel(
-                OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+                // Graph optimizations copy/fold fp32 weights and
+                // raise peak RSS; weights are already external.
+                OrtSession.SessionOptions.OptLevel.NO_OPT)
             setMemoryPatternOptimization(false)
             // Desktop prototype OOMed with the CPU mem arena on.
             try {
@@ -192,6 +199,18 @@ object JaEngine {
                 else null
             val tensors = entry.getJSONArray("tensors")
             val external = HashMap<String, OnnxTensorLike>()
+            // ONE direct buffer for all fp32 weights of this
+            // session (sliced per tensor) instead of hundreds of
+            // allocateDirect calls: less fragmentation and direct
+            // -memory accounting overhead at the 360MB hubert peak.
+            var totalElems = 0L
+            for (i in 0 until tensors.length()) {
+                totalElems += tensors.getJSONArray(i).getLong(2) / 4
+            }
+            val weightBuf = ByteBuffer
+                .allocateDirect((totalElems * 4).toInt())
+                .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+            var weightPos = 0
             for (i in 0 until tensors.length()) {
                 val t = tensors.getJSONArray(i)
                 val name = t.getString(0)
@@ -213,10 +232,12 @@ object JaEngine {
                         "!= $countLong elements"
                 }
                 val count = countLong.toInt()
-                // Direct buffer: fp32 weights live in native memory,
-                // not the capped Java heap.
-                val buf = ByteBuffer.allocateDirect(count * 4)
-                    .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                // Slice of the single session weight buffer.
+                val buf = weightBuf.duplicate()
+                buf.position(weightPos)
+                buf.limit(weightPos + count)
+                val slice = buf.slice()
+                weightPos += count
                 if (fp16) {
                     // offset/length are fp32 byte space. In the fp16
                     // file the tensor starts at byte offset/2, i.e.
@@ -232,7 +253,7 @@ object JaEngine {
                             "bin limit ${shortBuf.limit()}"
                     }
                     for (j in 0 until count) {
-                        buf.put(j, halfToFloat(
+                        slice.put(j, halfToFloat(
                             shortBuf.get(start + j).toInt() and 0xFFFF))
                     }
                 } else {
@@ -241,14 +262,14 @@ object JaEngine {
                             "[$offset, ${offset + length}) exceeds " +
                             "bin limit ${binMap.limit()}"
                     }
-                    val slice = binMap.duplicate()
+                    val src = binMap.duplicate()
                         .order(ByteOrder.LITTLE_ENDIAN)
-                    slice.position(offset.toInt())
-                    slice.limit((offset + length).toInt())
-                    buf.put(slice.asFloatBuffer())
+                    src.position(offset.toInt())
+                    src.limit((offset + length).toInt())
+                    slice.put(src.asFloatBuffer())
                 }
-                buf.rewind()
-                val tensor = OnnxTensor.createTensor(env, buf, dims)
+                slice.rewind()
+                val tensor = OnnxTensor.createTensor(env, slice, dims)
                 external[name] = tensor
                 keepAlive.add(tensor)
             }
@@ -330,7 +351,7 @@ object JaEngine {
 
     /**
      * Reference preprocessing, from the desktop denoise pass that
-     * removed the 啥猫 BGM rumble: trim to the cleanest 3-5s window
+     * removed the 啥猫 BGM rumble: trim to the cleanest 3-4s window
      * (highest voiced-energy density), highpass 80Hz + spectral
      * gate, append 0.3s silence (Genie load_audio behaviour).
      * Input is the stored reference at 24kHz; returns 32k + 16k.
@@ -346,7 +367,7 @@ object JaEngine {
 
     /** Cleanest window of 3-5s by frame energy / low-frequency ratio. */
     private fun trimCleanSegment(x: FloatArray, sr: Int): FloatArray {
-        val target = min(x.size, sr * 5)
+        val target = min(x.size, sr * 4)
         if (x.size <= target) return x
         val frame = sr / 10
         var bestStart = 0

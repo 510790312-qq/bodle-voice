@@ -23,6 +23,15 @@ import java.security.MessageDigest
  * downloaded single-threaded with no cancel and no error).
  */
 object Asr {
+    /** Free ASR sessions before Japanese generation (memory). */
+    @Synchronized
+    fun release() {
+        try { recognizer?.release() } catch (e: Exception) {}
+        recognizer = null
+        try { senseRecognizer?.release() } catch (e: Exception) {}
+        senseRecognizer = null
+    }
+
     private var recognizer: OfflineRecognizer? = null
     private const val MODEL_SIZE = 81828675L
     private val MODEL_URLS = listOf(
