@@ -125,7 +125,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var status: TextView
     private lateinit var progress: ProgressBar
     private lateinit var playBtn: Button
-    private lateinit var shareIconBtn: ShareIconView
+    private var shareBtn: Button? = null
     private lateinit var checkUpdateBtn: TextView
     private val navState = mutableIntStateOf(0)
     // Dock appearance as Compose state so the transparency slider and the
@@ -159,6 +159,7 @@ class MainActivity : ComponentActivity() {
     private var backToTopBtn: Button? = null
     private var generateFab: FabIconView? = null
     private var regenBtn: Button? = null
+    private var previewPlayer: android.media.MediaPlayer? = null
     // Floating button state: false = 🎙 generate, true = ▶ play the
     // just-generated MP3 (long-press downloads it). Any script/voice/
     // speed change resets it back to 🎙.
@@ -231,6 +232,12 @@ class MainActivity : ComponentActivity() {
                 p.edit().remove("script_reset_to_voice").apply()
                 restoredInput = null
                 autoScriptText = null
+                // New voice: FAB must be the generate button, not
+                // the previous take's play button, and the old
+                // status line must not claim a finished take.
+                fabPlayReady = false
+                restoredStatus = null
+                currentPage = 0
                 // Newly selected voice (added / previous deleted): its
                 // saved speed applies, not the previous voice's slider.
                 restoredSpeed = null
@@ -274,6 +281,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        try { previewPlayer?.release() } catch (e: Exception) {}
+        previewPlayer = null
         releasePlayer()
         executor.shutdownNow()
         updateExecutor.shutdownNow()
@@ -541,7 +550,12 @@ class MainActivity : ComponentActivity() {
     private fun pinnedNames(): Set<String> =
         prefs().getStringSet("pinned_voices", emptySet()) ?: emptySet()
 
-    /** Pinned voice cards first; voiceCards indices (allVoices order) unchanged. */
+    /**
+     * Pinned voice cards first, newest first within each group
+     * (voices are appended in creation order, so reverse index =
+     * creation descending; old voices reverse their existing
+     * order). voiceCards indices (allVoices order) unchanged.
+     */
     private fun reorderVoiceCards() {
         val container = voiceCardsContainer ?: return
         // Empty state: the container holds the guidance label, not cards.
@@ -549,7 +563,9 @@ class MainActivity : ComponentActivity() {
         val pinned = pinnedNames()
         val voices = allVoices()
         val ordered = voiceCards.withIndex()
-            .sortedByDescending { voices.getOrNull(it.index)?.name in pinned }
+            .sortedWith(compareByDescending<IndexedValue<android.view.View>> {
+                voices.getOrNull(it.index)?.name in pinned
+            }.thenByDescending { it.index })
             .map { it.value }
         container.removeAllViews()
         ordered.forEach { container.addView(it) }
@@ -588,11 +604,18 @@ class MainActivity : ComponentActivity() {
         val box = homeVoiceBox ?: return
         box.removeAllViews()
         val voices = allVoices()
-        fun ordered(indices: List<Int>): List<Int> =
-            if (selectedVoiceIndex in indices) {
-                listOf(selectedVoiceIndex) +
-                    indices.filter { it != selectedVoiceIndex }
-            } else indices
+        // Current voice first, then pinned, newest first within
+        // each group (reverse creation order, as on the voice page).
+        fun ordered(indices: List<Int>): List<Int> {
+            val pinned = pinnedNames()
+            val rest = indices.filter { it != selectedVoiceIndex }
+                .sortedWith(compareByDescending<Int> {
+                    voices[it].name in pinned
+                }.thenByDescending { it })
+            return if (selectedVoiceIndex in indices) {
+                listOf(selectedVoiceIndex) + rest
+            } else rest
+        }
         fun addRow(title: String, indices: List<Int>, emptyHint: String?) {
             box.addView(label(title, 16f, bold = true))
             if (indices.isEmpty()) {
@@ -649,6 +672,39 @@ class MainActivity : ComponentActivity() {
             }
         }
         applySavedSpeedForCurrentVoice()
+    }
+
+    /** 试听: play a voice's stored reference recording; tap again stops. */
+    private fun previewVoice(voice: Voice) {
+        try {
+            previewPlayer?.let {
+                val wasPlaying = it.isPlaying
+                it.release(); previewPlayer = null
+                if (wasPlaying) return
+            }
+            if (!voice.assetPath.startsWith("/")) {
+                toast("这个音色没有可试听的参考音")
+                return
+            }
+            previewPlayer = android.media.MediaPlayer().apply {
+                setDataSource(voice.assetPath)
+                setOnCompletionListener {
+                    it.release()
+                    if (previewPlayer === it) previewPlayer = null
+                }
+                setOnErrorListener { mp, _, _ ->
+                    mp.release()
+                    if (previewPlayer === mp) previewPlayer = null
+                    toast("试听失败")
+                    true
+                }
+                prepare()
+                start()
+            }
+            toast("试听参考音：${voice.name}（再点一次停止）")
+        } catch (e: Exception) {
+            toast("试听失败：${e.message}")
+        }
     }
 
     private fun showPage(index: Int) {
@@ -832,21 +888,6 @@ class MainActivity : ComponentActivity() {
             setPadding(dp(14), 0, 0, 0)
         }
         saveSpeedRow.addView(savedSpeedLabel, LinearLayout.LayoutParams(0, -2, 1f))
-        // Share icon at the far right of the row, after 保存语速 and
-        // its label. Drawn vector (box + up arrow) — the old ⤴ glyph
-        // rendered inconsistently / unclearly across fonts.
-        shareIconBtn = ShareIconView(this).apply {
-            accent = accentColor()
-            // No background plate (per Bodle): bare icon, smaller.
-            background = null
-            contentDescription = "分享配音"
-            isEnabled = restoredLastFile?.let { File(it).exists() } == true
-            alpha = if (isEnabled) 1f else 0.45f
-            setOnClickListener { onSave(shareAfter = true) }
-        }
-        saveSpeedRow.addView(shareIconBtn, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-            leftMargin = dp(6)
-        })
         optionCard.addView(saveSpeedRow)
         optionCard.addView(label("音效", 16f, bold = true).apply {
             setPadding(0, dp(16), 0, 0)
@@ -897,6 +938,11 @@ class MainActivity : ComponentActivity() {
             if (!generating) onGenerate()
         }
         actionRow.addView(regenBtn, LinearLayout.LayoutParams(0, dp(52), 1f).apply {
+            leftMargin = dp(10)
+        })
+        // 分享 as a text button after 重新生成, same style.
+        shareBtn = actionButton("分享") { onSave(shareAfter = true) }
+        actionRow.addView(shareBtn, LinearLayout.LayoutParams(0, dp(52), 1f).apply {
             leftMargin = dp(10)
         })
         resultCard.addView(actionRow)
@@ -1032,6 +1078,16 @@ class MainActivity : ComponentActivity() {
             column.addView(nameRow)
             voiceCard.addView(column, LinearLayout.LayoutParams(0, -2, 1f))
             voiceCard.addView(label(if (index == selectedVoiceIndex) "✓" else "", 18f, bold = true, color = accentColor()))
+            // 试听: play the stored reference recording.
+            voiceCard.addView(label("▶", 16f, bold = true,
+                color = accentColor()).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(6), dp(2), dp(6))
+                contentDescription = "试听参考音"
+                isLongClickable = true
+                setOnLongClickListener { openVoiceDouyin(voice); true }
+                setOnClickListener { previewVoice(voice) }
+            })
             val isFav = voice.name in favoriteNames()
             voiceCard.addView(label(if (isFav) "★" else "☆", 18f,
                 color = if (isFav) Color.parseColor("#FFC24B") else subColor()).apply {
@@ -3608,24 +3664,31 @@ class MainActivity : ComponentActivity() {
         var currentMask = 1 shl defaultEmotion
         var pendingMask = 0 // tags seen since last text (stacking)
         fun addSegment(segment: String, emotion: Int) {
-            if (hasKana(segment)) {
-                val chunks = splitJapanese(segment)
-                chunks.forEachIndexed { i, chunk ->
+            // Mixed Chinese/Japanese: split into language runs and
+            // route each to its engine (ZipVoice zh/en, GPT-SoVITS
+            // ja), concatenated in order with the usual chunk gap.
+            // Emotion mask carries across runs. Before this, any
+            // kana sent the whole segment to the Japanese engine
+            // and the Chinese part was dropped.
+            val runs = LangRuns.split(segment)
+            val runChunks = runs.map { run ->
+                run to if (run.isJapanese) splitJapanese(run.text)
+                    else splitText(run.text)
+            }.filter { it.second.isNotEmpty() }
+            val totalChunks = runChunks.sumOf { it.second.size }
+            var chunkIndex = 0
+            for ((run, chunks) in runChunks) {
+                val hasLaughter = !run.isJapanese &&
+                    chunks.any { it.contains('哈') }
+                for (chunk in chunks) {
                     jobs.add(GenJob.Speech(
                         chunk, emotion,
-                        isFirst = i == 0,
-                        isLast = i == chunks.lastIndex,
-                        hasLaughter = false, isJapanese = true))
+                        isFirst = chunkIndex == 0,
+                        isLast = chunkIndex == totalChunks - 1,
+                        hasLaughter = hasLaughter,
+                        isJapanese = run.isJapanese))
+                    chunkIndex++
                 }
-                return
-            }
-            val chunks = splitText(segment)
-            val hasLaughter = chunks.any { it.contains('哈') }
-            chunks.forEachIndexed { i, chunk ->
-                jobs.add(GenJob.Speech(
-                    chunk, emotion,
-                    isFirst = i == 0, isLast = i == chunks.lastIndex,
-                    hasLaughter = hasLaughter))
             }
         }
         fun flushStandalone(mask: Int) {
@@ -3787,9 +3850,7 @@ class MainActivity : ComponentActivity() {
         generateFab?.apply { isEnabled = true; setAlpha(0.6f); state = FabIconView.State.BUSY }
         regenBtn?.apply { isEnabled = false; alpha = 0.45f }
         if (::playBtn.isInitialized) { playBtn.isEnabled = false; playBtn.alpha = 0.45f }
-        if (::shareIconBtn.isInitialized) {
-            shareIconBtn.isEnabled = false; shareIconBtn.alpha = 0.45f
-        }
+        shareBtn?.apply { isEnabled = false; alpha = 0.45f }
         progress.visibility = View.VISIBLE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // Release (not stop) so no stale player survives into the
@@ -3842,6 +3903,18 @@ class MainActivity : ComponentActivity() {
                             setStatus("正在生成第 $speechIndex/${speechJobs.size} 段$emoTag…\n「${job.text.take(40)}」")
                             val segmentSamples: FloatArray
                             if (job.isJapanese) {
+                                // Mixed script, Chinese segment first:
+                                // ZipVoice was lazily reloaded above and
+                                // would sit in memory through the
+                                // Japanese model load (the 1.1.9 OOM).
+                                // Release it; a later Chinese segment
+                                // reloads it via ensureEngine().
+                                if (engine != null) {
+                                    try { engine!!.release() } catch (e: Exception) {}
+                                    engine = null
+                                    tts = null
+                                    System.gc()
+                                }
                                 // GPT-SoVITS true clone @32kHz,
                                 // resampled into the 24kHz take.
                                 // Emotion punctuation injection is
@@ -3859,6 +3932,11 @@ class MainActivity : ComponentActivity() {
                                     onStatus = { setStatus(it) })
                                 segmentSamples =
                                     JaEngine.resample(ja, 32000, 24000)
+                                // Sessions already closed per stage;
+                                // prompt a GC so direct buffers are
+                                // back before ZipVoice reloads for a
+                                // following Chinese segment.
+                                System.gc()
                             } else {
                                 val gen = GenerationConfig(
                                     silenceScale = 0.2f,
@@ -3929,7 +4007,7 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     playBtn.isEnabled = true; playBtn.alpha = 1f
                     regenBtn?.apply { isEnabled = true; alpha = 1f }
-                    shareIconBtn.isEnabled = true; shareIconBtn.alpha = 1f
+                    shareBtn?.apply { isEnabled = true; alpha = 1f }
                     // Edited/switched during generation: this audio is
                     // the old script/settings. Keep 🎙 so the next tap
                     // regenerates; play/share still work on this take
@@ -3995,9 +4073,9 @@ class MainActivity : ComponentActivity() {
                         isEnabled = hasFile
                         alpha = if (hasFile) 1f else 0.45f
                     }
-                    if (::shareIconBtn.isInitialized) {
-                        shareIconBtn.isEnabled = hasFile
-                        shareIconBtn.alpha = if (hasFile) 1f else 0.45f
+                    shareBtn?.apply {
+                        isEnabled = hasFile
+                        alpha = if (hasFile) 1f else 0.45f
                     }
                     progress.visibility = View.GONE
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -5087,12 +5165,21 @@ class MainActivity : ComponentActivity() {
                 // in the filtered allVoices() list (stale entries whose
                 // files are gone are skipped there), not raw arr size.
                 val newIndex = allVoices().size
+                // New voice defaults to pinned (top of voice page
+                // and dubbing rows) and selected.
+                val pinned = pinnedNames().toMutableSet().apply { add(name) }
                 prefs().edit()
                     .putString("custom_voices", arr.toString())
                     .putInt("selected_voice", newIndex)
+                    .putStringSet("pinned_voices", pinned)
                     .putBoolean("script_reset_to_voice", true)
                     .apply()
                 selectedVoiceIndex = newIndex
+                // Land on the dubbing page after recreate: the FAB
+                // only shows there, so staying on the parse page
+                // left no generate button to tap.
+                currentPage = 0
+                fabPlayReady = false
                 statusView.text = "音色「$name」已添加并选中，去配音页直接生成。"
                 toast("已添加并选中音色：$name")
                 recreate()

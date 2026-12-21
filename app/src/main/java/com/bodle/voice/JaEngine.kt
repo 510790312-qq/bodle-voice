@@ -219,25 +219,43 @@ object JaEngine {
     // ------------------------------------------------------------ audio prep
 
     /**
-     * Reference preprocessing, from the desktop denoise pass that
-     * removed the 啥猫 BGM rumble: trim to the cleanest 3-4s window
-     * (highest voiced-energy density), highpass 80Hz + spectral
-     * gate, append 0.3s silence (Genie load_audio behaviour).
-     * Input is the stored reference at 24kHz; returns 32k + 16k.
+     * Reference preprocessing. Desktop similarity sweep
+     * (2026-12-21, 啥猫 reference, speaker cosine): aligned
+     * 7.8s segment cos 0.617 no leakage, aligned 4.1s 0.564,
+     * and the old "loudest 4s window + first 48 phonemes"
+     * leaked prompt text 3/3 — the window sat at 3.4-7.4s
+     * while the phonemes covered the transcript head, almost
+     * no overlap. So: take up to 8s, and slice the prompt
+     * phonemes proportionally to the window actually used
+     * (fractions returned here), ~10 phonemes/sec.
+     * Denoise stays highpass 80Hz + spectral gate floor 0.05
+     * (worth +0.10 cos on short references); no loudness
+     * normalisation (measured worse). Append 0.3s silence
+     * (Genie load_audio behaviour).
+     * Returns (32k, 16k, windowStartFraction to windowEndFraction).
      */
-    fun prepareReference(ref24k: FloatArray): Pair<FloatArray, FloatArray> {
-        val trimmed = trimCleanSegment(ref24k, 24000)
+    fun prepareReference(
+        ref24k: FloatArray,
+    ): Triple<FloatArray, FloatArray, Pair<Float, Float>> {
+        val (trimmed, startFrac, endFrac) =
+            trimCleanSegment(ref24k, 24000)
         val denoised = spectralGate(trimmed, 24000, hpHz = 80.0, floor = 0.05f)
         val withSilence = denoised + FloatArray(24000 * 3 / 10)
         val ref32 = resample(withSilence, 24000, 32000)
         val ref16 = resample(withSilence, 24000, 16000)
-        return ref32 to ref16
+        return Triple(ref32, ref16, startFrac to endFrac)
     }
 
-    /** Cleanest window of 3-5s by frame energy / low-frequency ratio. */
-    private fun trimCleanSegment(x: FloatArray, sr: Int): FloatArray {
-        val target = min(x.size, sr * 4)
-        if (x.size <= target) return x
+    /**
+     * Cleanest window of up to 8s by frame energy, with its
+     * start/end as fractions of the whole reference so prompt
+     * phonemes can be sliced to the same span.
+     */
+    private fun trimCleanSegment(
+        x: FloatArray, sr: Int,
+    ): Triple<FloatArray, Float, Float> {
+        val target = min(x.size, sr * 8)
+        if (x.size <= target) return Triple(x, 0f, 1f)
         val frame = sr / 10
         var bestStart = 0
         var bestScore = -1.0
@@ -262,7 +280,10 @@ object JaEngine {
             if (score > bestScore) { bestScore = score; bestStart = start }
             start += frame
         }
-        return x.copyOfRange(bestStart, bestStart + target)
+        return Triple(
+            x.copyOfRange(bestStart, bestStart + target),
+            bestStart.toFloat() / x.size,
+            (bestStart + target).toFloat() / x.size)
     }
 
     fun resample(x: FloatArray, fromSr: Int, toSr: Int): FloatArray {
@@ -495,7 +516,7 @@ object JaEngine {
         val key = voiceKey + "|" + spacedKanaRef
         refCache?.let { if (it.key == key) return it }
         onStatus("正在分析参考声音（日语克隆）…")
-        val (ref32, ref16) = prepareReference(ref24k)
+        val (ref32, ref16, window) = prepareReference(ref24k)
         // Cross-language prompt: kana reference -> Japanese
         // phonemes; Chinese reference (no kana) -> pinyin
         // phonemes via the ZipVoice lexicon. GPT-SoVITS supports
@@ -511,12 +532,23 @@ object JaEngine {
             throw IllegalStateException(
                 "参考文字无法识别读音，请把参考文字改成实际说的话再试")
         }
-        // Reference audio is trimmed to ~4s; a full-length
-        // transcript mismatches it and leaks prompt text into
-        // the output (measured desktop: 90 zh phones -> leakage
-        // prefix). Cap prompt phonemes to the trimmed length.
-        if (refPhonemes.size > 48) {
-            refPhonemes = refPhonemes.copyOf(48)
+        // Slice prompt phonemes to the same span as the audio
+        // window (proportional by offset): audio/phoneme
+        // misalignment leaks prompt text and hurts similarity
+        // (desktop sweep 2026-12-21). Cap ~10 phonemes/sec of
+        // window (8s -> 80; aligned 7.8s/79 was the best).
+        run {
+            val n = refPhonemes.size
+            val from = (window.first * n).toInt().coerceIn(0, n)
+            val to = (window.second * n).toInt()
+                .coerceIn(from, n)
+            if (to > from) {
+                refPhonemes = refPhonemes.copyOfRange(from, to)
+            }
+            val cap = 80
+            if (refPhonemes.size > cap) {
+                refPhonemes = refPhonemes.copyOf(cap)
+            }
         }
         // hubert ssl_content [1,768,T]
         val ssl: FloatArray; val sslLen: Int
