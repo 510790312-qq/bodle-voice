@@ -240,6 +240,11 @@ object JaEngine {
         val (trimmed, startFrac, endFrac) =
             trimCleanSegment(ref24k, 24000)
         val denoised = spectralGate(trimmed, 24000, hpHz = 80.0, floor = 0.05f)
+        // Gate edge spikes must not pollute hubert/speaker features.
+        for (i in denoised.indices) {
+            if (!denoised[i].isFinite()) denoised[i] = 0f
+            else denoised[i] = denoised[i].coerceIn(-1f, 1f)
+        }
         val withSilence = denoised + FloatArray(24000 * 3 / 10)
         val ref32 = resample(withSilence, 24000, 32000)
         val ref16 = resample(withSilence, 24000, 16000)
@@ -286,26 +291,37 @@ object JaEngine {
             (bestStart + target).toFloat() / x.size)
     }
 
+    /**
+     * Windowed-sinc resample (32-tap Blackman). Linear interpolation
+     * folded 13-16kHz hiss down into 8-12kHz at only ~-10dB, heard
+     * as 电流声 on Japanese output; sinc keeps aliasing below -60dB.
+     */
     fun resample(x: FloatArray, fromSr: Int, toSr: Int): FloatArray {
-        if (fromSr == toSr) return x
-        val n = (x.size.toLong() * toSr / fromSr).toInt()
+        if (x.isEmpty()) return FloatArray(0)
+        if (fromSr == toSr) return x.copyOf()
+        val n = maxOf(1, (x.size.toLong() * toSr / fromSr).toInt())
         val out = FloatArray(n)
         val ratio = fromSr.toDouble() / toSr
+        val cutoff = 0.92 * minOf(1.0, 1.0 / ratio)
+        val half = 16
         for (i in 0 until n) {
             val pos = i * ratio
-            val idx = pos.toInt()
-            val frac = (pos - idx).toFloat()
-            val a = x[min(idx, x.size - 1)]
-            val b = x[min(idx + 1, x.size - 1)]
-            out[i] = a + (b - a) * frac
-        }
-        // Gentle anti-alias lowpass when downsampling.
-        if (toSr < fromSr) {
-            var prev = out[0]
-            for (i in out.indices) {
-                prev += 0.7f * (out[i] - prev)
-                out[i] = prev
+            val center = kotlin.math.floor(pos).toInt()
+            var acc = 0.0; var wsum = 0.0
+            for (k in center - half + 1..center + half) {
+                val d = pos - k
+                val ad = kotlin.math.abs(d)
+                if (ad >= half) continue
+                val win = 0.42 - 0.5 * cos(2 * PI * (d + half) / (2 * half)) +
+                    0.08 * cos(4 * PI * (d + half) / (2 * half))
+                val sinc = if (ad < 1e-9) cutoff
+                    else kotlin.math.sin(PI * cutoff * d) / (PI * d)
+                val w = sinc * win
+                val v = x[k.coerceIn(0, x.size - 1)]
+                acc += w * (if (v.isFinite()) v else 0f)
+                wsum += w
             }
+            out[i] = if (wsum != 0.0) (acc / wsum).toFloat() else 0f
         }
         return out
     }
@@ -318,10 +334,31 @@ object JaEngine {
     fun spectralGate(
         input: FloatArray, sr: Int, hpHz: Double, floor: Float,
     ): FloatArray {
-        var x = highpass(input, sr, hpHz)
+        // A single NaN/Inf in VITS output spreads through the
+        // bidirectional highpass to every sample -> silent MP3 that
+        // still reports success. Sanitize before any IIR stage.
+        val clean = FloatArray(input.size) {
+            val v = input[it]
+            if (v.isFinite()) v.coerceIn(-2f, 2f) else 0f
+        }
+        var x = highpass(clean, sr, hpHz)
         val nfft = 1024
         val hop = 256
         if (x.size < nfft * 2) return x
+        // Reflect-pad both ends: WOLA norm -> 0 at the edges used to
+        // amplify the first samples by up to ~1e6 (段首爆音) and zero
+        // the tail. Pad, process, crop back.
+        val pad = nfft
+        val padded = FloatArray(x.size + 2 * pad)
+        for (i in padded.indices) {
+            val src = when {
+                i < pad -> pad - i
+                i >= pad + x.size -> 2 * x.size + pad - i - 2
+                else -> i - pad
+            }
+            padded[i] = x[src.coerceIn(0, x.size - 1)]
+        }
+        x = padded
         val frames = (x.size - nfft) / hop + 1
         val bins = nfft / 2 + 1
         val window = FloatArray(nfft) {
@@ -373,12 +410,11 @@ object JaEngine {
         for (i in out.indices) {
             if (norm[i] > 1e-6f) out[i] /= norm[i]
         }
-        // Head/tail where the window sum is tiny: keep highpassed.
-        for (i in 0 until min(hop, out.size)) {
-            if (norm[i] <= 1e-6f) out[i] = x[i]
+        for (i in out.indices) {
+            if (!out[i].isFinite()) out[i] = 0f
         }
-        x = out
-        return x
+        // Crop the reflect padding back off.
+        return out.copyOfRange(pad, pad + clean.size)
     }
 
     private fun highpass(x: FloatArray, sr: Int, hz: Double): FloatArray {
@@ -474,6 +510,48 @@ object JaEngine {
         }
 
         onStatus("正在生成日语（真克隆模型，稍等）…")
+        // Quantized VITS occasionally emits NaN/near-silence; that
+        // used to become a silent MP3 reported as success （播放不了）.
+        // Validate content and retry once (sampling is stochastic).
+        var lastError: Exception? = null
+        for (attempt in 0..1) {
+            try {
+                val audio = generateOnce(env, modelDir, ref, textPhonemes)
+                var peak = 0f; var sumSq = 0.0; var bad = 0
+                for (v in audio) {
+                    if (!v.isFinite()) bad++
+                    else {
+                        val a = kotlin.math.abs(v)
+                        if (a > peak) peak = a
+                        sumSq += v.toDouble() * v
+                    }
+                }
+                val rms = if (audio.isEmpty()) 0.0
+                    else kotlin.math.sqrt(sumSq / audio.size)
+                log(context, "ja attempt=$attempt n=${audio.size} " +
+                    "peak=$peak rms=$rms nonFinite=$bad")
+                if (audio.size < 3200 || peak < 0.01f || rms < 0.001) {
+                    throw IllegalStateException(
+                        "日语生成异常（近静音），请重试")
+                }
+                // Sanitize + clamp any residual outliers.
+                for (i in audio.indices) {
+                    if (!audio[i].isFinite()) audio[i] = 0f
+                    else audio[i] = audio[i].coerceIn(-1f, 1f)
+                }
+                return audio
+            } catch (e: Exception) {
+                lastError = e
+                log(context, "ja attempt=$attempt failed: ${e.message}")
+            }
+        }
+        throw lastError ?: IllegalStateException("日语生成失败，请重试")
+    }
+
+    private fun generateOnce(
+        env: OrtEnvironment, modelDir: File,
+        ref: RefFeatures, textPhonemes: LongArray,
+    ): FloatArray {
         val semantic = t2s(env, modelDir, ref, textPhonemes)
 
         // Strip EOS (>=1024) tail like Genie.

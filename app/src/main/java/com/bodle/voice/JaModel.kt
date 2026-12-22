@@ -122,12 +122,24 @@ object JaModel {
 
     fun ready(context: Context): Boolean {
         val d = dir(context)
-        if (!File(d, MANIFEST_NAME).exists()) return false
+        // A complete FALLBACK pack is usable even if the manifest
+        // file is gone (JaEngine loads models by path and never
+        // reads the manifest); ensure() hash-verifies it.
         return localEntries(context).all { e ->
+            val f = File(d, e.name)
+            f.exists() && f.length() == e.size
+        } || FALLBACK.all { e ->
             val f = File(d, e.name)
             f.exists() && f.length() == e.size
         }
     }
+
+    /** Every FALLBACK file present with matching size+SHA-256. */
+    private fun fallbackVerified(d: File): Boolean =
+        FALLBACK.all { e ->
+            val f = File(d, e.name)
+            f.exists() && f.length() == e.size && sha256(f) == e.sha256
+        }
 
     @Volatile private var verified = false
 
@@ -213,6 +225,20 @@ object JaModel {
             if (ok) { verified = true; cleanupOldPack(d); return d }
         }
 
+        // Manifest missing/unparseable but the local pack matches
+        // the hardcoded FALLBACK hashes exactly: use it as-is.
+        // Before this, ensure() forced a manifest re-download and
+        // threw when the network was down, so a complete local
+        // pack could not generate Japanese offline.
+        if (local == null) {
+            if (verified) return d
+            if (fallbackVerified(d)) {
+                verified = true
+                cleanupOldPack(d)
+                return d
+            }
+        }
+
         // Manifest first: CI-built pack hashes are authoritative.
         var entries = local
         if (entries == null || !ready(context)) {
@@ -239,8 +265,14 @@ object JaModel {
         }
         val files = entries ?: FALLBACK
         if (entries == null && !manifestFile.exists()) {
-            // Old pack without "files": still need the manifest
-            // itself for JaEngine external-initializer layout.
+            // Manifest unreachable above. If the local files are
+            // complete against FALLBACK, generate with them
+            // instead of failing on the manifest download.
+            if (fallbackVerified(d)) {
+                verified = true
+                cleanupOldPack(d)
+                return d
+            }
             fetchOne(MANIFEST_NAME, -1L, manifestFile, 0L, 0L)
             if (JSONObject(manifestFile.readText())
                     .optJSONObject("models") == null) {

@@ -102,13 +102,274 @@ object JaG2p {
         "ょ" to listOf("y", "o"), "ゎ" to listOf("w", "a"),
     )
 
+    // ------------------------------------------------ numbers / latin
+    // Digits inside a Japanese run stay Japanese (LangRuns), so
+    // they must be read in Japanese here: 100円 -> ひゃくえん,
+    // 3時 -> さんじ, 12月21日 -> じゅうにがつにじゅういちにち.
+    // expandNumbers is also called by MainActivity.japaneseToRomaji
+    // before its single-kanji map, so counter kanji are consumed
+    // with their counter reading instead of a standalone reading
+    // (21日 must not become 21ひ). Latin words that stayed in the
+    // Japanese run are read as common-word kana or letter names.
+
+    private val ONES = listOf(
+        "", "いち", "に", "さん", "よん", "ご", "ろく", "なな",
+        "はち", "きゅう")
+
+    private fun under10000(n: Int): String {
+        val sb = StringBuilder()
+        val sen = n / 1000
+        if (sen > 0) sb.append(when (sen) {
+            1 -> "せん"; 3 -> "さんぜん"; 8 -> "はっせん"
+            else -> ONES[sen] + "せん"
+        })
+        val hyaku = (n / 100) % 10
+        if (hyaku > 0) sb.append(when (hyaku) {
+            1 -> "ひゃく"; 3 -> "さんびゃく"
+            6 -> "ろっぴゃく"; 8 -> "はっぴゃく"
+            else -> ONES[hyaku] + "ひゃく"
+        })
+        val juu = (n / 10) % 10
+        if (juu > 0) sb.append(
+            if (juu == 1) "じゅう" else ONES[juu] + "じゅう")
+        val one = n % 10
+        if (one > 0) sb.append(ONES[one])
+        return sb.toString()
+    }
+
+    /** Japanese reading of an integer (0 -> れい), up to 億. */
+    fun numberKana(n: Long): String {
+        if (n == 0L) return "れい"
+        if (n < 0) return "まいなす" + numberKana(-n)
+        val sb = StringBuilder()
+        val oku = n / 100_000_000
+        if (oku > 0) sb.append(numberKana(oku)).append("おく")
+        val man = (n / 10_000) % 10_000
+        if (man > 0) sb.append(under10000(man.toInt())).append("まん")
+        val rest = (n % 10_000).toInt()
+        if (rest > 0) sb.append(under10000(rest))
+        return sb.toString()
+    }
+
+    // 促音化 for counters: いち->いっ, ろく->ろっ, はち->はっ,
+    // じゅう->じゅっ, ひゃく->ひゃっ (100個 ひゃっこ).
+    private fun sokuon(base: String): String {
+        for (tail in listOf("いち", "ろく", "はち", "じゅう",
+                "びゃく", "ぴゃく", "ひゃく")) {
+            if (base.endsWith(tail)) {
+                return base.dropLast(1) + "っ"
+            }
+        }
+        return base
+    }
+
+    private fun counterReading(n: Long, counter: String): String {
+        val num = numberKana(n)
+        val last = (n % 10).toInt()
+        fun sokuonCounter(kana: String, digits: Set<Int>): String =
+            if (last in digits || (last == 0 && n >= 10)) {
+                sokuon(num) + kana
+            } else num + kana
+        return when (counter) {
+            "日" -> when (n) {
+                1L -> "ついたち"; 2L -> "ふつか"; 3L -> "みっか"
+                4L -> "よっか"; 5L -> "いつか"; 6L -> "むいか"
+                7L -> "なのか"; 8L -> "ようか"; 9L -> "ここのか"
+                10L -> "とおか"; 14L -> "じゅうよっか"
+                20L -> "はつか"; 24L -> "にじゅうよっか"
+                else -> num + "にち"
+            }
+            "日間" -> when (n) {
+                1L -> "いちにちかん"; 2L -> "ふつかかん"
+                3L -> "みっかかん"; 4L -> "よっかかん"
+                5L -> "いつかかん"; 6L -> "むいかかん"
+                7L -> "なのかかん"; 8L -> "ようかかん"
+                9L -> "ここのかかん"; 10L -> "とおかかん"
+                else -> num + "にちかん"
+            }
+            "つ" -> when (n) {
+                1L -> "ひとつ"; 2L -> "ふたつ"; 3L -> "みっつ"
+                4L -> "よっつ"; 5L -> "いつつ"; 6L -> "むっつ"
+                7L -> "ななつ"; 8L -> "やっつ"; 9L -> "ここのつ"
+                10L -> "とお"
+                else -> num + "つ"
+            }
+            "人" -> when (n) {
+                1L -> "ひとり"; 2L -> "ふたり"; 4L -> "よにん"
+                else -> num + "にん"
+            }
+            "時" -> when (n) {
+                4L -> "よじ"; 7L -> "しちじ"; 9L -> "くじ"
+                else -> num + "じ"
+            }
+            "月" -> when (n) {
+                4L -> "しがつ"; 7L -> "しちがつ"; 9L -> "くがつ"
+                else -> num + "がつ"
+            }
+            "年" -> if (n == 4L) "よねん" else num + "ねん"
+            "分" -> if (last in setOf(1, 3, 4, 6, 8) ||
+                    (last == 0 && n > 0)) {
+                sokuon(num) + "ぷん"
+            } else num + "ふん"
+            "個" -> sokuonCounter("こ", setOf(1, 6, 8))
+            "本" -> if (last == 3) num + "ぼん"
+                else sokuonCounter("ぽん", setOf(1, 6, 8))
+                    .let { if (it == num + "ぽん") num + "ほん" else it }
+            "匹" -> if (last == 3) num + "びき"
+                else sokuonCounter("ぴき", setOf(1, 6, 8))
+                    .let { if (it == num + "ぴき") num + "ひき" else it }
+            "杯" -> if (last == 3) num + "ばい"
+                else sokuonCounter("ぱい", setOf(1, 6, 8))
+                    .let { if (it == num + "ぱい") num + "はい" else it }
+            "泊" -> if (last == 3) num + "ぱく"
+                else sokuonCounter("ぱく", setOf(1, 6, 8))
+                    .let { if (it == num + "ぱく") num + "はく" else it }
+            "羽" -> when {
+                last == 3 -> num + "ば"
+                last in setOf(6, 8) || (last == 0 && n >= 10) ->
+                    sokuon(num) + "ぱ"
+                else -> num + "わ"
+            }
+            "回", "階" -> sokuonCounter("かい", setOf(1, 6, 8))
+            "歳", "才" -> if (n == 20L) "はたち"
+                else sokuonCounter("さい", setOf(1, 8))
+            "冊" -> sokuonCounter("さつ", setOf(1, 8))
+            "足" -> if (last == 3) num + "ぞく"
+                else sokuonCounter("そく", setOf(1, 8))
+            "着" -> sokuonCounter("ちゃく", setOf(1))
+            "頭" -> sokuonCounter("とう", setOf(1))
+            "円" -> num + "えん"
+            "秒" -> num + "びょう"
+            "枚" -> num + "まい"
+            "台" -> num + "だい"
+            "度" -> num + "ど"
+            "番" -> num + "ばん"
+            "号" -> num + "ごう"
+            "割" -> num + "わり"
+            "週間" -> num + "しゅうかん"
+            "時間" -> num + "じかん"
+            "年間" -> num + "ねんかん"
+            "ヶ月", "か月", "カ月" -> num + "かげつ"
+            // Kana counters keep their own spelling (katakana is
+            // normalised by the caller / phonemeIds).
+            else -> num + counter
+        }
+    }
+
+    // Counter suffixes matched after a number, longest first.
+    private val COUNTERS = listOf(
+        "キログラム", "キロメートル", "きろぐらむ", "きろめーとる",
+        "パーセント", "ぱーせんと", "リットル", "りっとる",
+        "グラム", "ぐらむ", "メートル", "めーとる", "センチ",
+        "せんち", "ミリ", "みり", "キロ", "きろ", "ドル", "どる",
+        "ユーロ", "ゆーろ", "ウォン", "うぉん",
+        "週間", "時間", "年間", "日間", "ヶ月", "か月", "カ月",
+        "円", "時", "分", "秒", "年", "月", "日", "人", "個", "本",
+        "枚", "台", "歳", "才", "回", "階", "匹", "杯", "頭", "羽",
+        "冊", "着", "足", "泊", "度", "番", "号", "割", "つ",
+    ).sortedByDescending { it.length }
+
+    /**
+     * Expand Arabic numerals (half/full width, thousands commas,
+     * decimals, %) to kana readings, consuming a following
+     * counter kanji/kana with its counter reading. Text without
+     * digits is returned unchanged.
+     */
+    fun expandNumbers(text: String): String {
+        if (text.none { it in '0'..'9' || it in '\uff10'..'\uff19' }) {
+            return text
+        }
+        var t = text.map { c ->
+            if (c in '\uff10'..'\uff19') ('0' + (c - '\uff10')) else c
+        }.joinToString("")
+        t = t.replace(Regex("(?<=\\d)[,，](?=\\d)"), "")
+        val counterAlt = COUNTERS.joinToString("|") {
+            Regex.escape(it)
+        }
+        val re = Regex("(\\d+)(?:\\.(\\d+))?(%|％|$counterAlt)?")
+        return re.replace(t) { m ->
+            val intPart = m.groupValues[1]
+            val frac = m.groupValues[2]
+            val suffix = m.groupValues[3]
+            when {
+                // Long digit strings (phone numbers) and leading
+                // zeros read digit by digit.
+                frac.isEmpty() && suffix.isEmpty() &&
+                    (intPart.length > 12 ||
+                        (intPart.length > 1 && intPart[0] == '0')) ->
+                    intPart.map {
+                        if (it == '0') "れい" else ONES[it - '0']
+                    }.joinToString("")
+                frac.isNotEmpty() -> {
+                    val head = numberKana(
+                        intPart.toLongOrNull() ?: 0L)
+                    val tail = frac.map {
+                        if (it == '0') "れい" else ONES[it - '0']
+                    }.joinToString("")
+                    val base = head + "てん" + tail
+                    when {
+                        suffix.isEmpty() -> base
+                        suffix == "%" || suffix == "％" ->
+                            base + "ぱーせんと"
+                        else -> base + counterReading(0, suffix)
+                            .removePrefix("れい")
+                    }
+                }
+                suffix == "%" || suffix == "％" -> {
+                    val num = numberKana(intPart.toLong())
+                    (if (num.endsWith("じゅう")) {
+                        num.dropLast(1) + "っ"
+                    } else num) + "ぱーせんと"
+                }
+                suffix.isNotEmpty() ->
+                    counterReading(intPart.toLong(), suffix)
+                else -> numberKana(intPart.toLong())
+            }
+        }
+    }
+
+    private val LATIN_WORDS = mapOf(
+        "hello" to "はろー", "hi" to "はい", "thanks" to "さんくす",
+        "thank" to "さんく", "you" to "ゆー", "ok" to "おーけー",
+        "yes" to "いえす", "no" to "のー", "good" to "ぐっど",
+        "morning" to "もーにんぐ", "iphone" to "あいふぉん",
+        "ipad" to "あいぱっど", "line" to "らいん",
+        "youtube" to "ゆーちゅーぶ", "google" to "ぐーぐる",
+        "twitter" to "ついったー", "instagram" to "いんすたぐらむ",
+        "tiktok" to "てぃっくとっく", "wifi" to "わいふぁい",
+        "kg" to "きろぐらむ", "km" to "きろめーとる",
+    )
+
+    private val LETTER_KANA = mapOf(
+        'a' to "えー", 'b' to "びー", 'c' to "しー", 'd' to "でぃー",
+        'e' to "いー", 'f' to "えふ", 'g' to "じー", 'h' to "えいち",
+        'i' to "あい", 'j' to "じぇー", 'k' to "けー", 'l' to "える",
+        'm' to "えむ", 'n' to "えぬ", 'o' to "おー", 'p' to "ぴー",
+        'q' to "きゅー", 'r' to "あーる", 's' to "えす",
+        't' to "てぃー", 'u' to "ゆー", 'v' to "ぶい",
+        'w' to "だぶりゅー", 'x' to "えっくす", 'y' to "わい",
+        'z' to "ぜっと",
+    )
+
+    /** Latin words -> common-word kana, else letter-name kana. */
+    fun expandLatin(text: String): String =
+        Regex("[A-Za-z]+").replace(text) { m ->
+            LATIN_WORDS[m.value.lowercase()]
+                ?: m.value.lowercase().map {
+                    LETTER_KANA[it] ?: ""
+                }.joinToString("")
+        }
+
     /**
      * [spacedKana] is MainActivity.japaneseToRomaji output:
      * space-separated kana morae, ASCII punctuation. Also accepts
      * raw kana text (digraphs are matched greedily either way).
      */
     fun phonemeIds(spacedKana: String): LongArray {
-        val t = spacedKana.replace(" ", "")
+        // Numbers/Latin that stayed in the Japanese run are read
+        // in Japanese (100円, AI, iPhone); japaneseToRomaji has
+        // usually expanded them already, this covers raw input.
+        val t = expandLatin(expandNumbers(spacedKana.replace(" ", "")))
             .map { c ->
                 if (c in 'ァ'..'ヶ') (c.code - 0x60).toChar() else c
             }.joinToString("")
@@ -140,7 +401,7 @@ object JaG2p {
                 one == "？" || one == "?" -> { out.add(4L); i++ }
                 one == "…" -> { out.add(321L); i++ }
                 one == "・" || one == "〜" || one == "~" -> i++
-                else -> i++ // unmapped kanji / latin / digits: dropped
+                else -> i++ // unmapped kanji: dropped
             }
         }
         // Collapse repeated punctuation, drop leading punctuation.

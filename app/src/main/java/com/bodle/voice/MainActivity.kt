@@ -103,7 +103,7 @@ class MainActivity : ComponentActivity() {
     private var waitingInstallPermission = false
     private var tts: OfflineTts? = null
     private val referenceCache = mutableMapOf<String, FloatArray>()
-    private var lastFile: File? = null
+    @Volatile private var lastFile: File? = null
     private var player: MediaPlayer? = null
     // Explicit player state: which file is loaded and whether it is
     // paused mid-play. Guessing from MediaPlayer state was the
@@ -112,7 +112,7 @@ class MainActivity : ComponentActivity() {
     // since-overwritten last.mp3) instead of loading the new take.
     private var playerFilePath: String? = null
     private var playerPaused = false
-    private var generating = false
+    @Volatile private var generating = false
     // Script the current lastFile was actually generated from; the
     // saved/shared MP3 name comes from this, not the (possibly since
     // edited) input box, so name and content always match.
@@ -160,10 +160,14 @@ class MainActivity : ComponentActivity() {
     private var generateFab: FabIconView? = null
     private var regenBtn: Button? = null
     private var previewPlayer: android.media.MediaPlayer? = null
+    // assetPath of the voice currently previewing, so tapping a
+    // different voice switches straight to it and tapping the
+    // same voice stops (the old code stopped on any tap).
+    private var previewVoicePath: String? = null
     // Floating button state: false = 🎙 generate, true = ▶ play the
     // just-generated MP3 (long-press downloads it). Any script/voice/
     // speed change resets it back to 🎙.
-    private var fabPlayReady = false
+    @Volatile private var fabPlayReady = false
     // Last auto-filled script (voice reference text / default). If the
     // script still equals this, switching voice refills it; user edits
     // are never overwritten.
@@ -237,6 +241,19 @@ class MainActivity : ComponentActivity() {
                 // status line must not claim a finished take.
                 fabPlayReady = false
                 restoredStatus = null
+                // The previous voice's take must not stay playable/
+                // shareable under the new voice: clear it so play/
+                // regenerate/share start disabled (buildUi reads
+                // restoredLastFile) and the FAB is the generate icon.
+                restoredLastFile?.let { path ->
+                    val f = File(path)
+                    if (f.parentFile == cacheDir) {
+                        try { f.delete() } catch (e: Exception) {}
+                    }
+                }
+                restoredLastFile = null
+                lastFile = null
+                generatedScript = null
                 currentPage = 0
                 // Newly selected voice (added / previous deleted): its
                 // saved speed applies, not the previous voice's slider.
@@ -281,8 +298,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        try { previewPlayer?.release() } catch (e: Exception) {}
-        previewPlayer = null
+        stopPreview()
         releasePlayer()
         executor.shutdownNow()
         updateExecutor.shutdownNow()
@@ -674,27 +690,40 @@ class MainActivity : ComponentActivity() {
         applySavedSpeedForCurrentVoice()
     }
 
-    /** 试听: play a voice's stored reference recording; tap again stops. */
+    private fun stopPreview() {
+        try { previewPlayer?.release() } catch (e: Exception) {}
+        previewPlayer = null
+        previewVoicePath = null
+    }
+
+    /** 试听: play a voice's stored reference recording. Tapping
+     *  the same voice stops; tapping another switches to it. */
     private fun previewVoice(voice: Voice) {
         try {
-            previewPlayer?.let {
-                val wasPlaying = it.isPlaying
-                it.release(); previewPlayer = null
-                if (wasPlaying) return
-            }
+            val wasPlaying = previewPlayer?.isPlaying == true
+            val sameVoice = previewVoicePath == voice.assetPath
+            stopPreview()
+            if (wasPlaying && sameVoice) return
             if (!voice.assetPath.startsWith("/")) {
                 toast("这个音色没有可试听的参考音")
                 return
             }
+            previewVoicePath = voice.assetPath
             previewPlayer = android.media.MediaPlayer().apply {
                 setDataSource(voice.assetPath)
                 setOnCompletionListener {
                     it.release()
-                    if (previewPlayer === it) previewPlayer = null
+                    if (previewPlayer === it) {
+                        previewPlayer = null
+                        previewVoicePath = null
+                    }
                 }
                 setOnErrorListener { mp, _, _ ->
                     mp.release()
-                    if (previewPlayer === mp) previewPlayer = null
+                    if (previewPlayer === mp) {
+                        previewPlayer = null
+                        previewVoicePath = null
+                    }
                     toast("试听失败")
                     true
                 }
@@ -703,11 +732,14 @@ class MainActivity : ComponentActivity() {
             }
             toast("试听参考音：${voice.name}（再点一次停止）")
         } catch (e: Exception) {
+            stopPreview()
             toast("试听失败：${e.message}")
         }
     }
 
     private fun showPage(index: Int) {
+        // Leaving the page stops any voice preview.
+        if (index != currentPage) stopPreview()
         currentPage = index
         navState.intValue = index
         pageViews.forEachIndexed { i, page -> page.visibility = if (i == index) View.VISIBLE else View.GONE }
@@ -2448,8 +2480,24 @@ class MainActivity : ComponentActivity() {
             "走る" to "はしる", "歩く" to "あるく", "止まる" to "とまる",
             "始まる" to "はじまる", "終わる" to "おわる",
             "頑張る" to "がんばる", "頑張って" to "がんばって",
+            "値段" to "ねだん", "自分" to "じぶん",
+            "今月" to "こんげつ", "先月" to "せんげつ",
+            "来月" to "らいげつ", "毎月" to "まいげつ",
+            "毎日" to "まいにち", "毎年" to "まいねん",
+            "半分" to "はんぶん", "週間" to "しゅうかん",
+            "静か" to "しずか", "来ます" to "きます",
+            "来ました" to "きました", "来ません" to "きません",
+            "来ない" to "こない", "来て" to "きて",
+            "見ます" to "みます", "見ました" to "みました",
+            "見て" to "みて", "知らない" to "しらない",
+            "知って" to "しって",
         ).sortedByDescending { it.first.length }
         for ((kanji, kana) in words) t = t.replace(kanji, kana)
+        // Numbers in a Japanese run read in Japanese, counter
+        // included (100円 -> ひゃくえん, 21日 -> にじゅういちにち);
+        // must run before the single-kanji map below, which would
+        // read 日 as ひ / 月 as つき.
+        t = JaG2p.expandNumbers(t)
         // Single-kanji readings for SenseVoice transcripts (俺/鑑賞/
         // 大性...). Approximate on/kun choice; unmapped kanji are
         // left and read as Chinese, which mismatches the reference.
@@ -2502,6 +2550,14 @@ class MainActivity : ComponentActivity() {
             "良" to "よ", "真" to "ま", "嘘" to "うそ", "神" to "かみ",
             "悪" to "あく", "魔" to "ま", "王" to "おう", "姫" to "ひめ",
             "様" to "さま", "殿" to "どの", "君" to "くん", "氏" to "し",
+            "疲" to "つか", "欲" to "ほ", "値" to "ね", "段" to "だん",
+            "円" to "えん", "個" to "こ", "枚" to "まい",
+            "台" to "だい", "歳" to "さい", "才" to "さい",
+            "回" to "かい", "階" to "かい", "匹" to "ひき",
+            "杯" to "はい", "頭" to "とう", "羽" to "わ",
+            "冊" to "さつ", "着" to "ちゃく", "足" to "そく",
+            "泊" to "はく", "度" to "ど", "番" to "ばん",
+            "号" to "ごう", "割" to "わり",
         )
         t = t.map { c -> singleKanji[c.toString()] ?: c.toString() }
             .joinToString("")
@@ -2756,12 +2812,16 @@ class MainActivity : ComponentActivity() {
                 (preset == 13 && s.endsWith("。"))
             if (suffix.isNotEmpty() && !alreadyEnded) s += suffix
         }
-        if (mask and (1 shl 15) != 0 && isFirst && !s.startsWith("哼")) {
+        // Standalone prefix jobs (哼 / 唉…) must not prefix each
+        // other when 哼+叹息 stack: skip both on special text.
+        if (mask and (1 shl 15) != 0 && isFirst &&
+            !s.startsWith("哼") && !s.startsWith("唉")) {
             // Tsundere huff first, then the line in 哼 emotion.
             // Standalone [哼] arrives as plain 哼 and is untouched.
             s = "哼，$s"
         }
-        if (mask and (1 shl 12) != 0 && isFirst && !s.startsWith("唉")) {
+        if (mask and (1 shl 12) != 0 && isFirst &&
+            !s.startsWith("唉") && !s.startsWith("哼")) {
             // One drawn-out sigh, then speak. Repeated 唉…… sounded
             // staged; a single 唉 with breath decay reads natural.
             s = "唉，$s"
@@ -2804,18 +2864,10 @@ class MainActivity : ComponentActivity() {
         for (i in presets) { pitch *= pitchTable[i]; gain *= gainTable[i] }
         pitch = pitch.coerceIn(0.85f, 1.18f)
         gain = gain.coerceIn(0.18f, 1.25f)
-        // Anti-alias pre-filter when the resample decimates (pitch > 1):
-        // content above the new Nyquist would fold back as buzz.
-        val src = if (pitch > 1f) {
-            val alpha = (0.9f / pitch).coerceIn(0.5f, 1f)
-            val filtered = FloatArray(samples.size)
-            var lp = 0f
-            for (i in samples.indices) {
-                lp += alpha * (samples[i] - lp)
-                filtered[i] = lp
-            }
-            filtered
-        } else samples
+        // Windowed-sinc interpolation: Catmull-Rom cubic left image
+        // spurs only ~14dB down at 8kHz (sibilant fizz / 电流声） and
+        // a one-pole pre-filter could not remove kernel images.
+        val src = samples
         val outSize = (src.size / pitch).toInt().coerceAtLeast(1)
         val out = FloatArray(outSize)
         fun at(index: Int): Float =
@@ -2843,15 +2895,26 @@ class MainActivity : ComponentActivity() {
                 varPos += contour
                 p.toFloat()
             } else i * pitch
-            val idx = pos.toInt().coerceAtMost(src.size - 1)
-            val frac = pos - idx
-            // Catmull-Rom cubic through the four neighbouring samples.
-            val p0 = at(idx - 1); val p1 = at(idx)
-            val p2 = at(idx + 1); val p3 = at(idx + 2)
-            val f2 = frac * frac; val f3 = f2 * frac
-            val interp = 0.5f * ((2f * p1) + (-p0 + p2) * frac +
-                (2f * p0 - 5f * p1 + 4f * p2 - p3) * f2 +
-                (-p0 + 3f * p1 - 3f * p2 + p3) * f3)
+            val center = kotlin.math.floor(pos).toInt()
+            val maxPitch = maxOf(pitch, 1.18f)
+            val cutoff = 0.92 / maxOf(1f, maxPitch).toDouble()
+            val half = 16
+            var acc = 0.0; var wsum = 0.0
+            for (k in center - half + 1..center + half) {
+                val d = pos - k
+                val ad = kotlin.math.abs(d)
+                if (ad >= half) continue
+                val win = 0.42 - 0.5 * kotlin.math.cos(
+                    2 * Math.PI * (d + half) / (2 * half)) +
+                    0.08 * kotlin.math.cos(
+                        4 * Math.PI * (d + half) / (2 * half))
+                val sinc = if (ad < 1e-9) cutoff
+                    else kotlin.math.sin(Math.PI * cutoff * d) / (Math.PI * d)
+                val w = sinc * win
+                acc += w * at(k)
+                wsum += w
+            }
+            val interp = if (wsum != 0.0) (acc / wsum).toFloat() else 0f
             var v = interp * gain
             // Soft clip so the extra gain cannot hard-clip.
             // Asymptote 1.0 (0.95 + d/(1+20d) -> 0.95+0.05): the old
@@ -2992,7 +3055,9 @@ class MainActivity : ComponentActivity() {
             return kotlin.math.sqrt(acc / (end - from)).toFloat()
         }
         var start = 0
-        val headWins = minOf(30, x.size / win)
+        // 600ms window: speech starting after 300ms used to make
+        // the burst untrimmable （第一秒杂音漏检）.
+        val headWins = minOf(60, x.size / win)
         var priorMax = 0f
         if (!skipHead) for (w in 0 until headWins) {
             val r = rms(w * win)
@@ -3006,7 +3071,8 @@ class MainActivity : ComponentActivity() {
                 while (j < headWins && rms(j * win) < 0.02f) j++
                 // Speech must actually resume inside the window;
                 // otherwise this was a short utterance + silence.
-                if (j < headWins) start = j * win
+                // Back off 20ms so the first consonant head survives.
+                if (j < headWins) start = maxOf(0, (j - 2) * win)
                 break
             }
             if (r > priorMax) priorMax = r
@@ -3093,8 +3159,8 @@ class MainActivity : ComponentActivity() {
                 damp = 0.25f; predelayMs = 8f; tailSec = 0.6f
             }
             2 -> { // 电影院
-                roomScale = 1.6f; feedback = 0.82f; wet = 0.32f
-                damp = 0.45f; predelayMs = 35f; tailSec = 1.8f
+                roomScale = 1.6f; feedback = 0.74f; wet = 0.24f
+                damp = 0.58f; predelayMs = 35f; tailSec = 1.8f
             }
             3 -> { // 广场
                 roomScale = 2.2f; feedback = 0.66f; wet = 0.26f
@@ -3117,14 +3183,14 @@ class MainActivity : ComponentActivity() {
             8 -> { // 楼梯: hard stairwell, long predelay + discrete
                 // reflections bouncing down the flights
                 roomScale = 1.4f; feedback = 0.72f; wet = 0.30f
-                damp = 0.30f; predelayMs = 70f; tailSec = 1.6f
+                damp = 0.45f; predelayMs = 70f; tailSec = 1.6f
                 echoTaps = listOf(
                     120f to 0.20f, 240f to 0.14f,
                     380f to 0.09f, 540f to 0.05f)
             }
             9 -> { // 商场: big space; crowd murmur mixed in below
-                roomScale = 1.8f; feedback = 0.78f; wet = 0.30f
-                damp = 0.42f; predelayMs = 30f; tailSec = 1.6f
+                roomScale = 1.8f; feedback = 0.70f; wet = 0.22f
+                damp = 0.50f; predelayMs = 30f; tailSec = 1.6f
             }
             10 -> { // 海边: open light reverb; waves mixed in below
                 roomScale = 1.2f; feedback = 0.55f; wet = 0.16f
@@ -3180,10 +3246,10 @@ class MainActivity : ComponentActivity() {
             out[i] = dry * (1f - wet * 0.5f) + v * wet + echo
         }
         if (preset == 4) mixBarMusic(out, x, sampleRate, rnd)
-        if (preset == 5) mixRain(out, sampleRate, rnd)
+        if (preset == 5) mixRain(out, x, sampleRate, rnd)
         if (preset == 7) carCabin(out, sampleRate)
-        if (preset == 9) mixCrowd(out, sampleRate, rnd)
-        if (preset == 10) mixWaves(out, sampleRate, rnd)
+        if (preset == 9) mixCrowd(out, x, sampleRate, rnd)
+        if (preset == 10) mixWaves(out, x, sampleRate, rnd)
         // Fade the last 300ms so reverb/music tail does not stop
         // dead (audible as a cut-off rumble in 酒吧）.
         val fadeTail = minOf((sampleRate * 0.3f).toInt(), n)
@@ -3210,12 +3276,34 @@ class MainActivity : ComponentActivity() {
      * band, so it cannot read as 电流音； level ~-28dB under voice,
      * faded in/out over the take + tail.
      */
-    private fun mixRain(out: FloatArray, sampleRate: Int,
+    /** Voice RMS for relative bed levels: fixed absolute beds were
+     *  only ~14dB under voice (comments claimed -28dB) and filled
+     *  every pause at full level, heard as 电流声. */
+    private fun voiceRms(x: FloatArray): Float {
+        if (x.isEmpty()) return 0f
+        var acc = 0.0
+        for (v in x) if (v.isFinite()) acc += v.toDouble() * v
+        return kotlin.math.sqrt(acc / x.size).toFloat()
+    }
+
+    /** Gap gate gain: beds duck to 22% when the voice is silent. */
+    private fun bedGate(env: Float, voiceLevel: Float): Float {
+        val t = env / (voiceLevel + 1e-6f)
+        return 0.22f + 0.78f * (t / (t + 0.25f))
+    }
+
+    private fun mixRain(out: FloatArray, voice: FloatArray,
+                        sampleRate: Int,
                         rnd: java.util.Random) {
-        var lp1 = 0f; var lp2 = 0f
+        var lp1 = 0f; var lp2 = 0f; var vEnv = 0f
+        val vLevel = voiceRms(voice)
+        val coeff = minOf(0.04f, vLevel * 0.37f)
         val fade = minOf(sampleRate / 2, out.size / 2)
         for (i in out.indices) {
             val white = rnd.nextFloat() * 2f - 1f
+            val vv = if (i < voice.size) kotlin.math.abs(voice[i]) else 0f
+            vEnv += (if (vv > vEnv) 0.002f else 0.0002f) * (vv - vEnv)
+            val gate = bedGate(vEnv, vLevel)
             // Two cascaded one-poles (~1.2kHz) -> soft pink rain.
             lp1 += 0.28f * (white - lp1)
             lp2 += 0.28f * (lp1 - lp2)
@@ -3232,7 +3320,7 @@ class MainActivity : ComponentActivity() {
                     (out.size - i).toFloat() / fade
                 else -> 1f
             }
-            out[i] += lp2 * 0.16f * swell * patter * env
+            out[i] += lp2 * coeff * swell * patter * env * gate
         }
     }
 
@@ -3242,17 +3330,24 @@ class MainActivity : ComponentActivity() {
      * slow amplitude wander from several detuned swells, very low
      * level (~-34dB) so it reads as distant chatter, no hiss band.
      */
-    private fun mixCrowd(out: FloatArray, sampleRate: Int,
+    private fun mixCrowd(out: FloatArray, voice: FloatArray,
+                         sampleRate: Int,
                          rnd: java.util.Random) {
-        var lp = 0f; var slow = 0f
+        var lp = 0f; var lp2 = 0f; var slow = 0f; var vEnv = 0f
+        val vLevel = voiceRms(voice)
+        val coeff = minOf(0.035f, vLevel * 0.33f)
         val fade = minOf(sampleRate / 2, out.size / 2)
         val ph = FloatArray(4) { rnd.nextFloat() * 6.28f }
         val fr = floatArrayOf(0.13f, 0.29f, 0.47f, 0.71f)
         for (i in out.indices) {
             val white = rnd.nextFloat() * 2f - 1f
-            lp += 0.16f * (white - lp)
-            slow += 0.012f * (lp - slow)
-            val band = lp - slow
+            lp += 0.10f * (white - lp)
+            lp2 += 0.10f * (lp - lp2)
+            slow += 0.012f * (lp2 - slow)
+            val band = lp2 - slow
+            val vv = if (i < voice.size) kotlin.math.abs(voice[i]) else 0f
+            vEnv += (if (vv > vEnv) 0.002f else 0.0002f) * (vv - vEnv)
+            val gate = bedGate(vEnv, vLevel)
             val t = i.toFloat() / sampleRate
             var swell = 0.75f
             for (k in 0..3) {
@@ -3264,7 +3359,7 @@ class MainActivity : ComponentActivity() {
                 i > out.size - fade -> (out.size - i).toFloat() / fade
                 else -> 1f
             }
-            out[i] += band * 0.14f * swell * env
+            out[i] += band * coeff * swell * env * gate
         }
     }
 
@@ -3273,15 +3368,21 @@ class MainActivity : ComponentActivity() {
      * cycles (wash in/out), soft top end only, level ~-26dB peak
      * of swell, faded over the take + tail. No hiss band.
      */
-    private fun mixWaves(out: FloatArray, sampleRate: Int,
+    private fun mixWaves(out: FloatArray, voice: FloatArray,
+                         sampleRate: Int,
                          rnd: java.util.Random) {
-        var lp1 = 0f; var lp2 = 0f
+        var lp1 = 0f; var lp2 = 0f; var vEnv = 0f
+        val vLevel = voiceRms(voice)
+        val coeff = minOf(0.14f, vLevel * 1.3f)
         val fade = minOf(sampleRate / 2, out.size / 2)
         val phase = rnd.nextFloat() * 6.28f
         for (i in out.indices) {
             val white = rnd.nextFloat() * 2f - 1f
             lp1 += 0.20f * (white - lp1)
             lp2 += 0.20f * (lp1 - lp2)
+            val vv = if (i < voice.size) kotlin.math.abs(voice[i]) else 0f
+            vEnv += (if (vv > vEnv) 0.002f else 0.0002f) * (vv - vEnv)
+            val gate = bedGate(vEnv, vLevel)
             val t = i.toFloat() / sampleRate
             val cyc = 0.5f + 0.5f * kotlin.math.sin(
                 2f * Math.PI.toFloat() * t / 9f + phase)
@@ -3291,7 +3392,7 @@ class MainActivity : ComponentActivity() {
                 i > out.size - fade -> (out.size - i).toFloat() / fade
                 else -> 1f
             }
-            out[i] += lp2 * 0.20f * swell * env
+            out[i] += lp2 * coeff * swell * env * gate
         }
     }
 
@@ -3423,7 +3524,7 @@ class MainActivity : ComponentActivity() {
                 if (rnd.nextFloat() < 0.25f) continue
                 val start = ((barStart + beat * beatSec) *
                     sampleRate).toInt()
-                val len = (0.03f * sampleRate).toInt()
+                val len = (0.018f * sampleRate).toInt()
                 var lp = 0f
                 for (i in 0 until len) {
                     val idx = start + i
@@ -3431,7 +3532,7 @@ class MainActivity : ComponentActivity() {
                     val noise = rnd.nextFloat() * 2f - 1f
                     lp += 0.55f * (noise - lp)
                     val env = 1f - i.toFloat() / len
-                    music[idx] += (noise - lp) * 0.012f * env * env
+                    music[idx] += lp * 0.005f * env * env
                 }
             }
             // Pluck melody: sparse pentatonic notes on eighth grid.
@@ -3452,7 +3553,7 @@ class MainActivity : ComponentActivity() {
         var sumSq = 0.0
         for (v in music) sumSq += v.toDouble() * v
         val rms = kotlin.math.sqrt(sumSq / maxOf(1, n)).toFloat()
-        val targetRms = 0.032f + rnd.nextFloat() * 0.01f
+        val targetRms = minOf(0.02f, voiceRms(voice) * 0.16f) * (0.85f + rnd.nextFloat() * 0.3f)
         val gain = if (rms > 0.0001f) targetRms / rms else 0f
         val fadeIn = (0.6f * sampleRate).toInt()
         val fadeOut = (1.2f * sampleRate).toInt()
@@ -3477,6 +3578,13 @@ class MainActivity : ComponentActivity() {
 
     private fun polishAudio(x: FloatArray, sampleRate: Int) {
         if (x.isEmpty()) return
+        // Sanitize first: one NaN poisons the DC-blocker IIR for
+        // the rest of the take; one huge spike used to make the
+        // peak ceiling crush the whole file to near-silence.
+        for (i in x.indices) {
+            val v = x[i]
+            x[i] = if (v.isFinite()) v.coerceIn(-2f, 2f) else 0f
+        }
         var prevIn = 0f
         var prevOut = 0f
         var lp = 0f
@@ -3495,9 +3603,20 @@ class MainActivity : ComponentActivity() {
             val a = kotlin.math.abs(lp)
             if (a > peak) peak = a
         }
-        if (peak > 0.92f) {
-            val scale = 0.92f / peak
+        // 99.9th-percentile peak: a lone outlier click must not
+        // scale the whole take down.
+        val absSorted = FloatArray(x.size) { kotlin.math.abs(x[it]) }
+            .sortedArray()
+        val pPeak = absSorted[
+            (absSorted.size * 0.999).toInt()
+                .coerceIn(0, absSorted.size - 1)]
+        if (pPeak > 0.92f) {
+            val scale = 0.92f / pPeak
             for (i in x.indices) x[i] *= scale
+        }
+        for (i in x.indices) {
+            if (!x[i].isFinite()) x[i] = 0f
+            else x[i] = x[i].coerceIn(-0.98f, 0.98f)
         }
         // Whole-file fades are just anti-click (8ms); the first
         // segment already had its own fade-in.
@@ -3676,6 +3795,23 @@ class MainActivity : ComponentActivity() {
                     else splitText(run.text)
             }.filter { it.second.isNotEmpty() }
             val totalChunks = runChunks.sumOf { it.second.size }
+            // [哼]/[叹息] prefix sound: emotionText prepends 哼，/
+            // 唉， to the first ZipVoice chunk, but when Japanese
+            // comes first that chunk is GPT-SoVITS and the prefix
+            // never sounded. Insert it as its own ZipVoice job in
+            // front, so both language orders start with the sound.
+            val prefixInserted =
+                runChunks.firstOrNull()?.first?.isJapanese == true &&
+                    emotion and ((1 shl 15) or (1 shl 12)) != 0
+            if (prefixInserted) {
+                for (idx in listOf(15, 12)) {
+                    if (emotion and (1 shl idx) == 0) continue
+                    jobs.add(GenJob.Speech(
+                        if (idx == 15) "哼" else "唉…", emotion,
+                        isFirst = true, isLast = false,
+                        hasLaughter = false))
+                }
+            }
             var chunkIndex = 0
             for ((run, chunks) in runChunks) {
                 val hasLaughter = !run.isJapanese &&
@@ -3683,7 +3819,7 @@ class MainActivity : ComponentActivity() {
                 for (chunk in chunks) {
                     jobs.add(GenJob.Speech(
                         chunk, emotion,
-                        isFirst = chunkIndex == 0,
+                        isFirst = chunkIndex == 0 && !prefixInserted,
                         isLast = chunkIndex == totalChunks - 1,
                         hasLaughter = hasLaughter,
                         isJapanese = run.isJapanese))
@@ -3839,6 +3975,7 @@ class MainActivity : ComponentActivity() {
             return
         }
 
+        stopPreview()
         generating = true
         generationBusy = true
         genDirty = false
@@ -3932,6 +4069,26 @@ class MainActivity : ComponentActivity() {
                                     onStatus = { setStatus(it) })
                                 segmentSamples =
                                     JaEngine.resample(ja, 32000, 24000)
+                                // VITS level varies and every later
+                                // stage only turns down; normalize
+                                // the Japanese segment to peak 0.85
+                                // (max +24dB) before emotion DSP so
+                                // quiet takes are actually audible.
+                                run {
+                                    var pk = 0f
+                                    for (v in segmentSamples) {
+                                        if (v.isFinite()) {
+                                            val a = kotlin.math.abs(v)
+                                            if (a > pk) pk = a
+                                        }
+                                    }
+                                    if (pk > 0.001f && pk < 0.85f) {
+                                        val g = minOf(0.85f / pk, 16f)
+                                        for (i in segmentSamples.indices) {
+                                            segmentSamples[i] *= g
+                                        }
+                                    }
+                                }
                                 // Sessions already closed per stage;
                                 // prompt a GC so direct buffers are
                                 // back before ZipVoice reloads for a
@@ -3966,6 +4123,12 @@ class MainActivity : ComponentActivity() {
                             // DSP per segment so mixed emotions each get
                             // their own pitch/gain/whisper treatment;
                             // edge fades stop boundary clicks.
+                            for (i in segmentSamples.indices) {
+                                val v = segmentSamples[i]
+                                segmentSamples[i] =
+                                    if (v.isFinite())
+                                        v.coerceIn(-2f, 2f) else 0f
+                            }
                             val segment = applyEmotionAudio(
                                 trimSegmentArtifacts(
                                     segmentSamples, sampleRate,
@@ -3990,8 +4153,31 @@ class MainActivity : ComponentActivity() {
                 // played as silence. Old take is deleted after.
                 val outFile = File(cacheDir,
                     "last-${System.currentTimeMillis()}.mp3")
+                // Content validation, not just file size: a silent
+                // take encodes to the same CBR size as a real one.
+                run {
+                    var pk = 0f; var sumSq = 0.0
+                    for (v in samples) {
+                        if (v.isFinite()) {
+                            val a = kotlin.math.abs(v)
+                            if (a > pk) pk = a
+                            sumSq += v.toDouble() * v
+                        }
+                    }
+                    val rms = if (samples.isEmpty()) 0.0
+                        else kotlin.math.sqrt(sumSq / samples.size)
+                    JaEngine.log(this@MainActivity,
+                        "take n=${samples.size} peak=$pk rms=$rms")
+                    if (samples.size < sampleRate / 10 ||
+                        pk < 0.01f || rms < 0.001) {
+                        throw IllegalStateException(
+                            "生成的音频近乎静音，重新生成一下")
+                    }
+                }
                 Mp3Encoder.encode(samples, sampleRate, outFile)
-                if (outFile.length() < 1024) {
+                val expectedBytes =
+                    samples.size.toLong() * 16000 / sampleRate
+                if (outFile.length() < expectedBytes / 2) {
                     throw IllegalStateException(
                         "生成的音频文件异常（${outFile.length()} 字节），重新生成一下")
                 }
@@ -4095,6 +4281,7 @@ class MainActivity : ComponentActivity() {
 
     private fun onPlay() {
         if (generating) { toast("正在生成，稍等一下"); return }
+        stopPreview()
         val file = lastFile
         if (file == null || !file.exists() || file.length() == 0L) {
             toast("还没有可播放的音频，先生成一条")
@@ -5175,6 +5362,16 @@ class MainActivity : ComponentActivity() {
                     .putBoolean("script_reset_to_voice", true)
                     .apply()
                 selectedVoiceIndex = newIndex
+                // New voice landing: previous take is not this
+                // voice's audio; play/regen/share reset with it.
+                lastFile?.let { f ->
+                    if (f.parentFile == cacheDir) {
+                        try { f.delete() } catch (e: Exception) {}
+                    }
+                }
+                lastFile = null
+                restoredLastFile = null
+                generatedScript = null
                 // Land on the dubbing page after recreate: the FAB
                 // only shows there, so staying on the parse page
                 // left no generate button to tap.
@@ -5811,6 +6008,17 @@ class MainActivity : ComponentActivity() {
                     // speaking the deleted voice's reference text.
                     if (wasSelected) {
                         ed.putBoolean("script_reset_to_voice", true)
+                        // Deleted voice's take must not stay
+                        // playable under the voice taking its place.
+                        lastFile?.let { f ->
+                            if (f.parentFile == cacheDir) {
+                                try { f.delete() } catch (e: Exception) {}
+                            }
+                        }
+                        lastFile = null
+                        restoredLastFile = null
+                        generatedScript = null
+                        fabPlayReady = false
                     }
                     ed.apply()
                     toast("已删除音色：${voice.name}")
