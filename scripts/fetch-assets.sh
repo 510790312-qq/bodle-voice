@@ -55,4 +55,9 @@ python3 scripts/make-en-lexicon.py /tmp/bodle-voice-dl/cmudict.dict "$MODEL_DIR/
 python3 scripts/make-ja-lexicon.py "$MODEL_DIR/lexicon.txt"
 # Built-in voices removed in v1.3.11: no reference WAVs to decode.
 
+# Fail loudly if the lexicon lost its English/kana entries: a
+# Chinese-only lexicon builds fine but silently breaks en/ja.
+grep -q '^hello ' "$MODEL_DIR/lexicon.txt" || { echo "lexicon missing English entries" >&2; exit 1; }
+grep -q '^あ ' "$MODEL_DIR/lexicon.txt" || { echo "lexicon missing kana entries" >&2; exit 1; }
+
 echo "assets ready"
