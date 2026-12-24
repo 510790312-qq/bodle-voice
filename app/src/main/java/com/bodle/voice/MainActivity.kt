@@ -865,7 +865,7 @@ class MainActivity : ComponentActivity() {
             resetFabToGenerate()
         }))
         optionCard.addView(label(
-            "高质量：中文/日语真克隆（首次需下载约462MB模型），英文用快速模式；快速：中文/英文快速生成，日语仍真克隆。",
+            "高质量：中文/英文生成更细致，日语/微调音色真克隆（首次需下载约462MB模型）；快速：生成更快，日语/微调音色仍真克隆。",
             12.5f, color = subColor()).apply {
             setPadding(dp(2), dp(6), dp(2), 0)
         })
@@ -3756,9 +3756,9 @@ class MainActivity : ComponentActivity() {
             // Kana segment: GPT-SoVITS true clone instead of
             // ZipVoice; text keeps the raw Japanese.
             val isJapanese: Boolean = false,
-            // GPT-SoVITS true clone (Japanese always; Chinese in
-            // 高质量 mode). English / standalone sounds stay on
-            // ZipVoice even in 高质量 mode.
+            // GPT-SoVITS true clone (Japanese always; Chinese
+            // only for fine-tuned voices). English / standalone
+            // sounds stay on ZipVoice.
             val useGpt: Boolean = false,
         ) : GenJob()
         object Pause : GenJob()
@@ -3843,7 +3843,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Split a Chinese/English run for 高质量 mode into
+     * Split a Chinese/English run for a fine-tuned voice into
      * (text, useGpt) spans: Han spans go to GPT-SoVITS,
      * English phrases stay on ZipVoice (no English G2P for the
      * GPT symbol set in-app). A single short/common Latin token
@@ -3930,7 +3930,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun parseEmotionJobs(
-        text: String, defaultEmotion: Int, highQuality: Boolean,
+        text: String, defaultEmotion: Int, gptChinese: Boolean,
     ): List<GenJob> {
         val tagRegex = Regex(
             "\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|悲伤|生气|愤怒|偷摸|低语|叹息|休息|重点|哼|御姐音|妩媚|停顿)\\]")
@@ -3954,8 +3954,12 @@ class MainActivity : ComponentActivity() {
             // route each to its engine, concatenated in order with
             // the usual chunk gap. Emotion mask carries across
             // runs. Japanese always uses GPT-SoVITS; Chinese uses
-            // it in 高质量 mode and ZipVoice in 快速 mode; English
-            // phrases stay on ZipVoice either way.
+            // it ONLY for fine-tuned voices (1.1.17: ordinary
+            // voices sounded less like the reference on GPT
+            // zero-shot than on ZipVoice, device verdict
+            // 2026-12-24, so 高质量/快速 both stay ZipVoice and
+            // differ only in diffusion steps); English phrases
+            // stay on ZipVoice either way.
             data class Chunk(
                 val text: String, val isJapanese: Boolean,
                 val useGpt: Boolean, val hasLaughter: Boolean,
@@ -3966,7 +3970,7 @@ class MainActivity : ComponentActivity() {
                     for (chunk in splitJapanese(run.text)) {
                         chunks.add(Chunk(chunk, true, true, false))
                     }
-                } else if (highQuality) {
+                } else if (gptChinese) {
                     for ((spanText, useGpt) in splitZhEnSpans(run.text)) {
                         val parts = if (useGpt) splitGptZh(spanText)
                             else splitText(spanText)
@@ -4081,12 +4085,13 @@ class MainActivity : ComponentActivity() {
 
 
     /**
-     * One GPT-SoVITS segment (Japanese, or Chinese in 高质量
-     * mode) at 24kHz, peak-normalised like the old Japanese
-     * path. Chinese additionally gets WSOLA tempo correction
-     * toward the reference speech rate, with the speed slider
-     * and emotion multiplier stacked on top; Japanese keeps
-     * its measured parameters untouched (no tempo, denoise on,
+     * One GPT-SoVITS segment (Japanese, or Chinese for a
+     * fine-tuned voice) at 24kHz, peak-normalised like the old
+     * Japanese path. FT Chinese additionally gets WSOLA tempo
+     * correction toward the reference speech rate, with the
+     * speed slider and emotion multiplier stacked on top;
+     * Japanese keeps its measured parameters untouched (no
+     * tempo except the FT fixed factor, denoise on,
      * 80-phoneme prompt cap).
      */
     private fun generateGptSegment(
@@ -4183,10 +4188,16 @@ class MainActivity : ComponentActivity() {
             // Tempo: match the reference rate first (GPT output
             // ran ~25% slow on the desktop sample), then the
             // slider and emotion multipliers stack on top.
-            val actualRate = if (samples.isNotEmpty()) {
-                hanMapped / (samples.size / 24000.0)
+            // Same silence trim as the reference rate: GPT
+            // output carries fixed head/tail silence, which on
+            // a short sentence (default script = 10 chars)
+            // crushed actualRate and slammed the correction
+            // into the 1.40 clamp — rushed, warbly WSOLA.
+            val actualSeconds = Tempo.trimmedSeconds(samples, 24000)
+            val actualRate = if (actualSeconds > 0) {
+                hanMapped / actualSeconds
             } else 0.0
-            val match = Tempo.matchFactor(refRate, actualRate)
+            val match = Tempo.rateFactor(refRate, actualRate, hanMapped)
             val total = (match * baseSpeed *
                 emotionSpeedMultiplier(job.emotion))
                 .coerceIn(0.5f, 1.75f)
@@ -4296,8 +4307,10 @@ class MainActivity : ComponentActivity() {
         val ftUsable = voice.isFt && ftProblem == null
         val jobs = parseEmotionJobs(
             text, emotionPreset,
-            highQuality = ftUsable ||
-                (qualitySteps != 4 && ftProblem == null))
+            // Chinese GPT only for fine-tuned voices (see
+            // parseEmotionJobs); ordinary Chinese is ZipVoice
+            // in both quality modes since 1.1.17.
+            gptChinese = ftUsable)
         val speechJobs = jobs.filterIsInstance<GenJob.Speech>()
         if (speechJobs.isEmpty()) {
             toast("先输入要配音的文字")
@@ -4333,7 +4346,6 @@ class MainActivity : ComponentActivity() {
                 val hasJapanese = speechJobs.any { it.isJapanese }
                 val hasGpt = speechJobs.any { it.useGpt }
                 val hasZipVoice = speechJobs.any { !it.useGpt }
-                val highQuality = steps != 4
                 // GPT-only scripts skip the ZipVoice model
                 // download; mixed scripts fetch both packs. A GPT
                 // failure falls back per segment (below), which
@@ -4355,7 +4367,7 @@ class MainActivity : ComponentActivity() {
                         gptNotice = if (ftUsable) {
                             "底座模型没下载好，微调音色已改用快速模式生成。"
                         } else {
-                            "高质量模型没下载好，已改用快速模式生成。"
+                            "真克隆模型没下载好，已改用快速模式生成。"
                         }
                     }
                 }
@@ -4402,7 +4414,11 @@ class MainActivity : ComponentActivity() {
                 // reference, or text too short to trust).
                 val refHanChars = voice.referenceText.count {
                     it in '\u4e00'..'\u9fff' }
-                val refSeconds = refRaw.size / 24000.0
+                // Trim leading/trailing silence: the stored
+                // reference can carry head/tail dead air that
+                // dilutes the rate and then over/under-corrects
+                // every generated segment (1.1.15 语速不对）.
+                val refSeconds = Tempo.trimmedSeconds(refRaw, 24000)
                 val refRate = if (!refHasKana && refHanChars >= 8 &&
                     refSeconds >= 2.0) {
                     refHanChars / refSeconds
@@ -4462,14 +4478,14 @@ class MainActivity : ComponentActivity() {
                                     gptNotice = if (ftUsable) {
                                         "微调生成失败，已改用快速模式生成。"
                                     } else {
-                                        "高质量生成失败，已改用快速模式生成。"
+                                        "真克隆生成失败，已改用快速模式生成。"
                                     }
                                     segmentSamples = null
                                 }
                                 System.gc()
                             }
                             if (segmentSamples == null) {
-                                if ((highQuality || ftUsable) && !job.useGpt &&
+                                if (ftUsable && !job.useGpt &&
                                     job.text.any {
                                         it in 'a'..'z' || it in 'A'..'Z'
                                     } && job.text.none {

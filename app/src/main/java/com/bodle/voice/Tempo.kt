@@ -6,8 +6,9 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * Pitch-preserving time stretch (WSOLA) for GPT-SoVITS Chinese
- * rate matching (1.1.15).
+ * Pitch-preserving time stretch (WSOLA) for GPT-SoVITS
+ * fine-tuned-voice Chinese rate matching (1.1.15, narrowed
+ * to FT voices in 1.1.17).
  *
  * Desktop measurement on the 狗狗大罗莉 sample: the reference
  * speaks ~5.5 chars/sec but zero-shot GPT output ran ~25%
@@ -70,7 +71,7 @@ object Tempo {
                             dot += a * b
                             e1 += a * a
                             e2 += b * b
-                            i += 2 // stride 2: search cost halves
+                            i += 4 // stride 4: search cost quarters, offset quality unchanged at 20ms frames
                         }
                         val score = dot / (sqrt(e1 * e2) + 1e-9)
                         if (score > bestScore) {
@@ -78,12 +79,12 @@ object Tempo {
                             bestOffset = offset
                         }
                     }
-                    offset += 4
+                    offset += 8
                 }
                 // Refine around the coarse winner.
                 val coarse = bestOffset
-                var fine = coarse - 3
-                while (fine <= coarse + 3) {
+                var fine = coarse - 7
+                while (fine <= coarse + 7) {
                     val cand = start + fine
                     if (cand >= 0 && cand + overlap <= x.size &&
                         tailStart + overlap <= out.size) {
@@ -143,6 +144,57 @@ object Tempo {
             !targetCharsPerSec.isFinite() ||
             !actualCharsPerSec.isFinite()) return 1f
         return (targetCharsPerSec / actualCharsPerSec)
-            .toFloat().coerceIn(0.80f, 1.40f)
+            .toFloat().coerceIn(0.85f, 1.30f)
+    }
+
+    /**
+     * Correction actually applied to a generated segment.
+     * Damped toward 1 (rate estimates from one short reference
+     * are noisy; full correction overshot on device in 1.1.15)
+     * and skipped for very short text, where fixed head/tail
+     * silence dominates the measured rate. FT quantized output
+     * ran ~23% slow on desktop (raw factor ~1.25), so the
+     * 1.30 clamp still covers it after damping (1.21).
+     */
+    fun rateFactor(
+        targetCharsPerSec: Double, actualCharsPerSec: Double,
+        chars: Int,
+    ): Float {
+        if (chars < 5) return 1f
+        val raw = matchFactor(targetCharsPerSec, actualCharsPerSec)
+        return 1f + (raw - 1f) * 0.85f
+    }
+
+    /**
+     * Duration with leading/trailing silence trimmed (20ms
+     * frames, threshold relative to the clip peak so a quiet
+     * reference and a loud generation trim alike). Internal
+     * pauses stay: they are part of the speech rate. Returns
+     * 0 for an all-silence clip.
+     */
+    fun trimmedSeconds(x: FloatArray, sampleRate: Int): Double {
+        if (x.isEmpty() || sampleRate <= 0) return 0.0
+        var peak = 0f
+        for (v in x) if (v.isFinite() && abs(v) > peak) peak = abs(v)
+        if (peak <= 0f) return 0.0
+        val frame = (sampleRate / 50).coerceAtLeast(1)
+        val thresh = peak * 0.06f
+        fun framePeak(start: Int): Float {
+            var m = 0f
+            val end = minOf(start + frame, x.size)
+            for (i in start until end) {
+                val a = abs(x[i])
+                if (a.isFinite() && a > m) m = a
+            }
+            return m
+        }
+        var first = 0
+        while (first + frame <= x.size &&
+            framePeak(first) < thresh) first += frame
+        var last = x.size
+        while (last - frame >= first &&
+            framePeak(last - frame) < thresh) last -= frame
+        if (last <= first) return 0.0
+        return (last - first).toDouble() / sampleRate
     }
 }

@@ -67,8 +67,36 @@ object JaEngine {
     )
     private var refCache: RefFeatures? = null
 
+    /**
+     * Generation sessions (t2s enc/first/stage + vits) cached
+     * across segments and generations (1.1.17 speed): creating
+     * them cost ~0.9s on desktop and seconds on the phone,
+     * paid again for every segment. Weights stay resident
+     * (~210MB of external data, mostly page cache); reference
+     * feature computation evicts them first so hubert/speaker/
+     * prompt never stack on top (K60 OOM history), and an FT
+     * re-import/delete evicts via clearRefCache so a replaced
+     * weight file at the same path is never served stale.
+     */
+    private val sessionCache = HashMap<String, OrtSession>()
+
+    @Synchronized
+    private fun cachedSession(
+        env: OrtEnvironment, modelFile: File,
+    ): OrtSession = sessionCache.getOrPut(modelFile.absolutePath) {
+        loadSession(env, modelFile).session
+    }
+
+    @Synchronized
+    private fun evictSessions() {
+        for (session in sessionCache.values) {
+            try { session.close() } catch (e: Exception) {}
+        }
+        sessionCache.clear()
+    }
+
     /** Drop cached reference features (FT pack re-import/delete). */
-    fun clearRefCache() { refCache = null }
+    fun clearRefCache() { refCache = null; evictSessions() }
 
     /**
      * Dual-directory weights (1.1.16 FT packs): hubert/speaker/
@@ -157,9 +185,9 @@ object JaEngine {
     ) : AutoCloseable {
         override fun close() {
             try { session.close() } catch (e: Exception) {}
-            // Hint GC so the next stage reuses address space
-            // instead of stacking on top of freed activations.
-            System.gc()
+            // No explicit System.gc() (1.1.17): it ran 7x per
+            // generation and cost more than it saved; the
+            // caller GCs once before the GPT model loads.
         }
     }
 
@@ -173,8 +201,13 @@ object JaEngine {
         env: OrtEnvironment, modelFile: File,
     ): LoadedSession {
         val opts = OrtSession.SessionOptions().apply {
-            // 2 threads: fewer per-thread arenas/activations;
-            // generation is memory-bound, not thread-bound here.
+            // 2 threads, desktop-measured 2026-12-24 (ja-pack-v3,
+            // NO_OPT): vits 4.6s@2 vs 6.5s@1 and 6.6s@4, stage
+            // step 11ms@2 vs 24ms@4 (shared-CPU VM, so 4+ may
+            // differ on the phone, but 2 is the measured-safe
+            // point and keeps per-thread arenas small on K60).
+            // BASIC_OPT gave no run gain and +1.7s create on
+            // vits/speaker, so NO_OPT stays.
             setIntraOpNumThreads(2)
             setInterOpNumThreads(1)
             setOptimizationLevel(
@@ -572,7 +605,7 @@ object JaEngine {
         var lastError: Exception? = null
         for (attempt in 0..1) {
             try {
-                val audio = generateOnce(env, modelDir, overrideDir, ref, targetPhonemes)
+                val audio = generateOnce(context, env, modelDir, overrideDir, ref, targetPhonemes)
                 var peak = 0f; var sumSq = 0.0; var bad = 0
                 for (v in audio) {
                     if (!v.isFinite()) bad++
@@ -605,10 +638,13 @@ object JaEngine {
     }
 
     private fun generateOnce(
+        context: Context,
         env: OrtEnvironment, modelDir: File, overrideDir: File?,
         ref: RefFeatures, textPhonemes: LongArray,
     ): FloatArray {
+        val t0 = System.currentTimeMillis()
         val semantic = t2s(env, modelDir, overrideDir, ref, textPhonemes)
+        val t1 = System.currentTimeMillis()
 
         // Strip EOS (>=1024) tail like Genie.
         var end = semantic.size
@@ -620,7 +656,9 @@ object JaEngine {
             throw IllegalStateException("生成失败，请重试")
         }
 
-        loadSession(env, resolveModel(modelDir, overrideDir, "vits_f16c.onnx")).use { loaded ->
+        run {
+            val loaded = cachedSession(
+                env, resolveModel(modelDir, overrideDir, "vits_f16c.onnx"))
             val inputs = mapOf(
                 "text_seq" to longTensor(
                     env, textPhonemes,
@@ -631,9 +669,12 @@ object JaEngine {
                 "ge_advanced" to floatTensor(
                     env, ref.geAdvanced, longArrayOf(1, 512, 1)),
             )
-            loaded.session.run(inputs).use { result ->
+            loaded.run(inputs).use { result ->
                 val audio = floatOut(result, 0)
                 for (t in inputs.values) t.close()
+                log(context, "gpt timing t2s=${t1 - t0}ms " +
+                    "vits=${System.currentTimeMillis() - t1}ms " +
+                    "semantic=${pred.size}")
                 // Output polish: highpass + spectral gate, same
                 // chain that cleaned the desktop sample.
                 return spectralGate(audio, 32000, hpHz = 75.0, floor = 0.06f)
@@ -652,7 +693,15 @@ object JaEngine {
         val key = voiceKey + "|" + denoiseRef + "|" + refPhonemeCap +
             "|" + refPhonemesIn.contentHashCode() +
             "|" + extraRefs24k.size + "|" + exactRef
-        refCache?.let { if (it.key == key) return it }
+        refCache?.let {
+            if (it.key == key) {
+                log(context, "ref features cache hit")
+                return it
+            }
+        }
+        // Free resident generation weights before hubert/
+        // speaker/prompt load on top of them (peak memory).
+        evictSessions()
         onStatus("正在分析参考声音（${label}克隆）…")
         val (ref32, ref16, window) =
             prepareReference(ref24k, denoiseRef, exactRef)
@@ -749,7 +798,9 @@ object JaEngine {
     ): LongArray {
         // Encoder
         val x: FloatArray; val xLen: Int; val prompts: LongArray
-        loadSession(env, resolveModel(modelDir, overrideDir, "t2s_enc_q8.onnx")).use { loaded ->
+        run {
+            val loaded = cachedSession(
+                env, resolveModel(modelDir, overrideDir, "t2s_enc_q8.onnx"))
             val inputs = mapOf(
                 "ref_seq" to longTensor(
                     env, ref.refPhonemes,
@@ -766,7 +817,7 @@ object JaEngine {
                 "ssl_content" to floatTensor(
                     env, ref.ssl, longArrayOf(1, 768, ref.sslLen.toLong())),
             )
-            loaded.session.run(inputs).use { r ->
+            loaded.run(inputs).use { r ->
                 x = floatOut(r, 0)
                 xLen = x.size / 512
                 prompts = longOut(r, 1)
@@ -780,15 +831,16 @@ object JaEngine {
         var yEmb: FloatArray
         var kv: List<FloatArray>
         var kvLen: Int
-        loadSession(env, resolveModel(modelDir, overrideDir, "t2s_first_q8.onnx"))
-            .use { loaded ->
+        run {
+            val loaded = cachedSession(
+                env, resolveModel(modelDir, overrideDir, "t2s_first_q8.onnx"))
                 val inputs = mapOf(
                     "x" to floatTensor(
                         env, x, longArrayOf(1, xLen.toLong(), 512)),
                     "prompts" to longTensor(
                         env, prompts, longArrayOf(1, prompts.size.toLong())),
                 )
-                loaded.session.run(inputs).use { r ->
+                loaded.run(inputs).use { r ->
                     y = longOut(r, 0)
                     yEmb = floatOut(r, 1)
                     kv = (2 until r.size()).map { floatOut(r, it) }
@@ -798,9 +850,10 @@ object JaEngine {
             }
 
         // Stage decoder loop (sampling inside the graph).
-        loadSession(env, resolveModel(modelDir, overrideDir, "t2s_stage_q8.onnx"))
-            .use { loaded ->
-                val inputNames = loaded.session.inputNames.toList()
+        run {
+            val loaded = cachedSession(
+                env, resolveModel(modelDir, overrideDir, "t2s_stage_q8.onnx"))
+            val inputNames = loaded.inputNames.toList()
                 var idx = 0
                 for (step in 0 until 500) {
                     idx = step
@@ -816,7 +869,7 @@ object JaEngine {
                             longArrayOf(kvLen.toLong(), 1, 512))
                     }
                     var stop = false
-                    loaded.session.run(inputs).use { r ->
+                    loaded.run(inputs).use { r ->
                         y = longOut(r, 0)
                         yEmb = floatOut(r, 1)
                         val stopVal = r[2].value
