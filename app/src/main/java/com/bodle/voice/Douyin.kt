@@ -362,9 +362,9 @@ object Douyin {
         if (pcmSize < sampleRate) throw IllegalStateException("提取到的声音太短")
         val at24k = JaEngine.resample(
             pcm.copyOf(pcmSize), sampleRate, 24000)
-        // Best speech window + denoise + RMS normalize (RefAudio):
-        // quiet sources with a high noise floor cloned unlike and
-        // hissy under the old first-9.5s peak-normalize route.
+        // Adaptive reference cleanup (RefAudio): clean sources
+        // keep the 1.1.13 first-9.5s route (most alike); only
+        // high-noise-floor sources get window + light denoise.
         val segments = RefAudio.cleanSegments(at24k, maxSegments = 4)
         writeWav(dest, segments.first())
         val extras = ArrayList<File>()

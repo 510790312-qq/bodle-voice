@@ -5,36 +5,98 @@ import kotlin.math.ln
 import kotlin.math.sqrt
 
 /**
- * Reference-audio cleanup for voice cloning (1.1.14).
+ * Reference-audio cleanup for voice cloning.
  *
- * Root cause of the 狗狗大罗莉 report (clone unlike + 电流音）:
- * the source is quiet (peak 0.28) with a high constant noise/BGM
- * floor (pause RMS only ~11dB below speech). The old extraction
- * peak-normalised with up to 4x gain, lifting that floor into the
- * prompt; ZipVoice then reproduced it as hiss in every pause
- * (generated pause floor only -10dB below voice, HF>6kHz share
- * double the reference). Linear-interpolation resampling from
- * 44.1kHz also folded hiss back in-band.
+ * 1.1.14 always picked a ~6s window, spectral-gate denoised
+ * (floor 0.08) and RMS-normalised, and denoised again at
+ * generation time. That fixed the 狗狗大罗莉 hiss (quiet
+ * source, peak 0.28, high constant noise/BGM floor) but
+ * Bodle judged ordinary voices less alike than 1.1.13.
+ * Desktop A/B (speaker-embedding cosine vs held-out original):
+ * denoise floor 0.08 cost 0.04-0.09 cosine on both the noisy
+ * sample and a clean reference, the shorter window cost
+ * ~0.03, RMS vs peak normalisation was minor. The gate eats
+ * breath/timbre detail the clone needs.
  *
- * Desktop A/B on that sample: spectral-gate denoise + RMS
- * normalisation + cutting at a natural pause moved the generated
- * pause floor to -19.5dB, halved HF energy, and raised mel
- * similarity to the original (0.82 -> 0.85).
+ * 1.1.18 is adaptive: clean references (frame-RMS p90/p10
+ * >= 24dB; clean sample measured 41dB, 狗狗大罗莉 20dB)
+ * take the exact 1.1.13 route (first 9.5s, peak normalise,
+ * no denoise; generation-time identity). Only noisy sources
+ * get window selection + light denoise (floor 0.30), which
+ * on 狗狗大罗莉 still moved the generated pause floor from
+ * -17.5dB (legacy) to -27.8dB (strong gate: -31.8dB).
  */
 object RefAudio {
     private const val SR = 24000
 
+    /** Frame-RMS p90/p10 in dB; >= this counts as clean. */
+    private const val CLEAN_SNR_DB = 24.0
+
+    fun snrDb(x: FloatArray): Double {
+        val frame = SR / 40 // 25ms
+        val frames = x.size / frame
+        if (frames < 10) return 99.0
+        val fr = DoubleArray(frames)
+        for (f in 0 until frames) {
+            var acc = 0.0
+            val base = f * frame
+            for (i in 0 until frame) {
+                val v = x[base + i].toDouble()
+                if (v.isFinite()) acc += v * v
+            }
+            fr[f] = sqrt(acc / frame)
+        }
+        fr.sort()
+        val p10 = fr[(frames * 0.10).toInt()]
+        val p90 = fr[(frames * 0.90).toInt().coerceAtMost(frames - 1)]
+        return 20.0 * kotlin.math.log10(p90 / maxOf(p10, 1e-9))
+    }
+
+    fun isClean(x: FloatArray): Boolean = snrDb(x) >= CLEAN_SNR_DB
+
     /**
-     * Clean a 24kHz mono reference: optionally pick the best
-     * speech window (extraction time, before ASR, so the
-     * transcript still aligns), spectral-gate denoise, then
-     * RMS-normalise (peak cap 0.95) instead of peak-normalising,
-     * which used to amplify the noise floor of quiet sources.
+     * Clean a 24kHz mono reference, adaptively (see class doc).
+     * Extraction (selectWindow=true): clean sources take the
+     * 1.1.13 legacy segment; noisy sources get best-window +
+     * light denoise. Generation (selectWindow=false): clean
+     * stored references pass through untouched (1.1.13 exact);
+     * noisy stored references get light denoise only.
      */
     fun clean(x: FloatArray, selectWindow: Boolean): FloatArray {
         if (x.size < SR / 2) return x
+        if (isClean(x)) {
+            return if (selectWindow) legacySegment(x) else x.copyOf()
+        }
         val seg = if (selectWindow) pickWindow(x) else x
         return cleanSegment(seg)
+    }
+
+    /** Exact 1.1.13 extraction segment: skip leading silence,
+     * up to 9.5s, trim trailing silence, peak-normalise. */
+    private fun legacySegment(x: FloatArray): FloatArray {
+        val win = SR / 10 // 0.1s
+        fun rms(from: Int): Double {
+            var acc = 0.0; var n = 0
+            for (i in from until minOf(from + win, x.size)) {
+                acc += x[i].toDouble() * x[i]; n++
+            }
+            return if (n == 0) 0.0 else sqrt(acc / n)
+        }
+        var start = 0
+        while (start + win < x.size && rms(start) < 0.02) start += win
+        if (start > SR * 4) start = 0
+        var end = minOf(x.size, start + SR * 19 / 2)
+        while (end - win > start + SR * 3 && rms(end - win) < 0.01) {
+            end -= win
+        }
+        val segment = x.copyOfRange(start, end)
+        var peak = 0f
+        for (v in segment) peak = maxOf(peak, abs(v))
+        val gain = (0.95f / maxOf(peak, 0.001f)).coerceAtMost(4f)
+        for (i in segment.indices) {
+            segment[i] = (segment[i] * gain).coerceIn(-1f, 1f)
+        }
+        return segment
     }
 
     /**
@@ -50,14 +112,23 @@ object RefAudio {
         x: FloatArray, maxSegments: Int = 4,
     ): List<FloatArray> {
         if (x.size < SR / 2) return listOf(x)
-        val main = pickWindowRange(x, emptyList())
         val out = ArrayList<FloatArray>()
-        out.add(cleanSegment(
-            trimEdges(x.copyOfRange(main.first, main.second))))
-        if (maxSegments <= 1) return out
         val used = ArrayList<Pair<Int, Int>>()
-        used.add(main.first to main.second)
-        var bestScore = main.third
+        var bestScore: Double
+        if (isClean(x)) {
+            // 1.1.13 main segment; extras (GPT embedding only)
+            // come from after it, undenoised like the main.
+            out.add(legacySegment(x))
+            used.add(0 to minOf(x.size, SR * 19 / 2 + SR * 4))
+            bestScore = 1.0
+        } else {
+            val main = pickWindowRange(x, emptyList())
+            out.add(cleanSegment(
+                trimEdges(x.copyOfRange(main.first, main.second))))
+            used.add(main.first to main.second)
+            bestScore = main.third
+        }
+        if (maxSegments <= 1) return out
         while (out.size < maxSegments) {
             val next = pickWindowRange(x, used)
             // Quality gate: an extra window much worse than the
@@ -65,15 +136,29 @@ object RefAudio {
             // averaged embedding away from the voice.
             if (next.third < bestScore * 0.55 || next.third <= 0) break
             used.add(next.first to next.second)
-            out.add(cleanSegment(
-                trimEdges(x.copyOfRange(next.first, next.second))))
+            val seg = trimEdges(x.copyOfRange(next.first, next.second))
+            out.add(if (isClean(seg)) peakNormalize(seg)
+                else cleanSegment(seg))
             if (next.third > bestScore) bestScore = next.third
         }
         return out
     }
 
+    private fun peakNormalize(input: FloatArray): FloatArray {
+        val seg = input.copyOf()
+        var peak = 0f
+        for (v in seg) peak = maxOf(peak, abs(v))
+        val gain = (0.95f / maxOf(peak, 0.001f)).coerceAtMost(4f)
+        for (i in seg.indices) {
+            seg[i] = (seg[i] * gain).coerceIn(-1f, 1f)
+        }
+        return seg
+    }
+
     private fun cleanSegment(input: FloatArray): FloatArray {
-        var seg = JaEngine.spectralGate(input, SR, hpHz = 70.0, floor = 0.08f)
+        // Light gate (floor 0.30, was 0.08 in 1.1.14): strong
+        // gating cost measurable speaker similarity.
+        var seg = JaEngine.spectralGate(input, SR, hpHz = 70.0, floor = 0.30f)
         // RMS target matches typical ZipVoice prompt level; gain
         // capped so a near-silent clip is not blown up.
         var acc = 0.0

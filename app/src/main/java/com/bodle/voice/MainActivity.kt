@@ -4383,12 +4383,11 @@ class MainActivity : ComponentActivity() {
                 }
                 var engine: OfflineTts? = null
                 val refRaw = readReferenceWav(voice.assetPath)
-                // Denoise the ZipVoice prompt (no window trim: the
-                // reference text covers the whole clip). Voices
-                // extracted before 1.1.14 carry their source noise
-                // floor, which the model reproduced as 电流音.
-                // GPT keeps the raw clip; JaEngine decides on
-                // reference denoise per target language.
+                // Adaptive prompt cleanup (1.1.18): clean stored
+                // references pass through exactly as 1.1.13
+                // (always-on denoise dulled likeness); only a
+                // high noise floor gets light denoise. GPT keeps
+                // the raw clip; JaEngine decides per language.
                 val ref = cleanReferenceCache.getOrPut(voice.assetPath) {
                     RefAudio.clean(refRaw, selectWindow = false)
                 }
@@ -5970,9 +5969,9 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
-        // Same cleanup as extracted references: best window,
-        // denoise, RMS normalize (peak normalize lifted the
-        // room-noise floor into the prompt as 电流音）.
+        // Same adaptive cleanup as extracted references:
+        // clean recordings keep the 1.1.13 route, noisy ones
+        // get best window + light denoise.
         val segments = RefAudio.cleanSegments(
             samples.toFloatArray(), maxSegments = 4)
         val dir = File(filesDir, "voices").apply { mkdirs() }
