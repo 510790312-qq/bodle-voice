@@ -103,6 +103,7 @@ class MainActivity : ComponentActivity() {
     private var waitingInstallPermission = false
     private var tts: OfflineTts? = null
     private val referenceCache = mutableMapOf<String, FloatArray>()
+    private val cleanReferenceCache = mutableMapOf<String, FloatArray>()
     @Volatile private var lastFile: File? = null
     private var player: MediaPlayer? = null
     // Explicit player state: which file is loaded and whether it is
@@ -4015,7 +4016,16 @@ class MainActivity : ComponentActivity() {
                     System.gc()
                 }
                 var engine: OfflineTts? = null
-                val ref = readReferenceWav(voice.assetPath)
+                val refRaw = readReferenceWav(voice.assetPath)
+                // Denoise the ZipVoice prompt (no window trim: the
+                // reference text covers the whole clip). Voices
+                // extracted before 1.1.14 carry their source noise
+                // floor, which the model reproduced as 电流音.
+                // Japanese keeps the raw clip; JaEngine denoises
+                // with its own measured parameters.
+                val ref = cleanReferenceCache.getOrPut(voice.assetPath) {
+                    RefAudio.clean(refRaw, selectWindow = false)
+                }
                 val all = ArrayList<Float>()
                 var sampleRate = 24000
                 var speechIndex = 0
@@ -4062,7 +4072,7 @@ class MainActivity : ComponentActivity() {
                                     this@MainActivity, jaDir!!,
                                     spacedKanaText =
                                         japaneseToRomaji(job.text),
-                                    ref24k = ref,
+                                    ref24k = refRaw,
                                     spacedKanaRef =
                                         japaneseToRomaji(voice.referenceText),
                                     voiceKey = voice.assetPath,
@@ -5537,21 +5547,11 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
-        // trim silence + normalize like extracted references
-        val win = 2400
-        fun rms(from: Int): Double {
-            var acc = 0.0; var n = 0
-            for (i in from until minOf(from + win, samples.size)) { acc += samples[i] * samples[i]; n++ }
-            return if (n == 0) 0.0 else kotlin.math.sqrt(acc / n)
-        }
-        var start = 0
-        while (start + win < samples.size && rms(start) < 0.015) start += win
-        var end = minOf(samples.size, start + sampleRate * 19 / 2)
-        while (end - win > start + sampleRate * 3 && rms(end - win) < 0.01) end -= win
-        val segment = samples.subList(start, end).toMutableList()
-        val peak = segment.maxOf { kotlin.math.abs(it) }.coerceAtLeast(0.001f)
-        val gain = (0.95f / peak).coerceAtMost(4f)
-        for (i in segment.indices) segment[i] = (segment[i] * gain).coerceIn(-1f, 1f)
+        // Same cleanup as extracted references: best window,
+        // denoise, RMS normalize (peak normalize lifted the
+        // room-noise floor into the prompt as 电流音）.
+        val segment = RefAudio.clean(
+            samples.toFloatArray(), selectWindow = true)
         val dir = File(filesDir, "voices").apply { mkdirs() }
         val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
         writePcmWav(wav, segment)
@@ -5568,7 +5568,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun writePcmWav(dest: File, samples: List<Float>) {
+    private fun writePcmWav(dest: File, samples: FloatArray) {
         val dataSize = samples.size * 2
         val buf = java.nio.ByteBuffer.allocate(44 + dataSize)
             .order(java.nio.ByteOrder.LITTLE_ENDIAN)
@@ -5985,6 +5985,7 @@ class MainActivity : ComponentActivity() {
                     prefs().edit().putString("custom_voices", kept.toString()).apply()
                     File(voice.assetPath).delete()
                     referenceCache.remove(voice.assetPath)
+                    cleanReferenceCache.remove(voice.assetPath)
                     // Drop the favorite/pinned entries and saved speed too,
                     // unless another voice shares the name.
                     if (allVoices().none { it.name == voice.name }) {

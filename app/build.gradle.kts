@@ -12,8 +12,8 @@ android {
         applicationId = "x.yy.py"
         minSdk = 26
         targetSdk = 34
-        versionCode = 13
-        versionName = "1.1.13"
+        versionCode = 14
+        versionName = "1.1.14"
 
         // sherpa-onnx AAR ships several ABIs; phones are arm64-v8a.
         ndk {

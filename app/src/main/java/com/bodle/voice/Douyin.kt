@@ -279,7 +279,7 @@ object Douyin {
      * Decodes the audio track to a 24 kHz mono PCM16 WAV (first [maxSeconds]
      * seconds), suitable as a voice-clone reference.
      */
-    fun extractReferenceWav(mp4: File, dest: File, maxSeconds: Int = 14) {
+    fun extractReferenceWav(mp4: File, dest: File, maxSeconds: Int = 30) {
         val extractor = MediaExtractor()
         extractor.setDataSource(mp4.absolutePath)
         var track = -1
@@ -303,12 +303,16 @@ object Douyin {
         val codec = MediaCodec.createDecoderByType(mime)
         codec.configure(format, null, null, 0)
         codec.start()
-        val pcm = mutableListOf<Float>()
-        val maxSamples = 24000 * maxSeconds
+        // Decode up to maxSeconds at native rate (mono mix), then
+        // windowed-sinc resample: linear interpolation folded
+        // hiss back in-band as 电流音 in the clone prompt.
+        var pcm = FloatArray(sampleRate * 4)
+        var pcmSize = 0
+        val maxSamples = sampleRate * maxSeconds
         val info = MediaCodec.BufferInfo()
         var inputDone = false
         var outputDone = false
-        while (!outputDone && pcm.size < maxSamples) {
+        while (!outputDone && pcmSize < maxSamples) {
             if (!inputDone) {
                 val inIndex = codec.dequeueInputBuffer(10000)
                 if (inIndex >= 0) {
@@ -330,22 +334,16 @@ object Douyin {
                 outBuf.limit(info.offset + info.size)
                 val shorts = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
                 val frames = shorts.remaining() / channels
-                // resample to 24 kHz by linear interpolation per frame block
-                val ratio = sampleRate.toDouble() / 24000.0
-                var pos = 0.0
-                while (pos < frames - 1 && pcm.size < maxSamples) {
-                    val idx = pos.toInt()
-                    val frac = (pos - idx).toFloat()
-                    var sumA = 0f
-                    var sumB = 0f
+                if (pcmSize + frames > pcm.size) {
+                    pcm = pcm.copyOf(maxOf(pcm.size * 2, pcmSize + frames))
+                }
+                for (f in 0 until frames) {
+                    if (pcmSize >= maxSamples) break
+                    var sum = 0f
                     for (c in 0 until channels) {
-                        sumA += shorts.get(idx * channels + c) / 32768f
-                        sumB += shorts.get((idx + 1) * channels + c) / 32768f
+                        sum += shorts.get(f * channels + c) / 32768f
                     }
-                    val a = sumA / channels
-                    val b = sumB / channels
-                    pcm.add(a + (b - a) * frac)
-                    pos += ratio
+                    pcm[pcmSize++] = sum / channels
                 }
                 codec.releaseOutputBuffer(outIndex, false)
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
@@ -354,29 +352,17 @@ object Douyin {
         codec.stop()
         codec.release()
         extractor.release()
-        if (pcm.size < 24000) throw IllegalStateException("提取到的声音太短")
-        // Skip leading silence/intro, keep up to 9.5s of actual speech,
-        // trim trailing silence and loudness-normalize: a clean prompt
-        // clones far better than raw video audio.
-        val win = 2400 // 0.1s
-        fun rms(from: Int): Double {
-            var acc = 0.0; var n = 0
-            for (i in from until minOf(from + win, pcm.size)) { acc += pcm[i] * pcm[i]; n++ }
-            return if (n == 0) 0.0 else kotlin.math.sqrt(acc / n)
-        }
-        var start = 0
-        while (start + win < pcm.size && rms(start) < 0.02) start += win
-        if (start > 24000 * 4) start = 0 // speech may start quiet; don't skip too much
-        var end = minOf(pcm.size, start + 24000 * 19 / 2)
-        while (end - win > start + 24000 * 3 && rms(end - win) < 0.01) end -= win
-        val segment = pcm.subList(start, end).toMutableList()
-        val peak = segment.maxOf { kotlin.math.abs(it) }.coerceAtLeast(0.001f)
-        val gain = (0.95f / peak).coerceAtMost(4f)
-        for (i in segment.indices) segment[i] = (segment[i] * gain).coerceIn(-1f, 1f)
+        if (pcmSize < sampleRate) throw IllegalStateException("提取到的声音太短")
+        val at24k = JaEngine.resample(
+            pcm.copyOf(pcmSize), sampleRate, 24000)
+        // Best speech window + denoise + RMS normalize (RefAudio):
+        // quiet sources with a high noise floor cloned unlike and
+        // hissy under the old first-9.5s peak-normalize route.
+        val segment = RefAudio.clean(at24k, selectWindow = true)
         writeWav(dest, segment)
     }
 
-    private fun writeWav(dest: File, samples: List<Float>) {
+    private fun writeWav(dest: File, samples: FloatArray) {
         val dataSize = samples.size * 2
         val buf = ByteBuffer.allocate(44 + dataSize).order(ByteOrder.LITTLE_ENDIAN)
         buf.put("RIFF".toByteArray(Charsets.US_ASCII))
