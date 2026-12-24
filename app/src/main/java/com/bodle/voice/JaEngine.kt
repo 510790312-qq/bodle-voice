@@ -17,7 +17,8 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * GPT-SoVITS v2ProPlus Japanese zero-shot clone (milestone 1).
+ * GPT-SoVITS v2ProPlus zero-shot clone: Japanese (1.1.5)
+ * and Chinese high-quality mode (1.1.15).
  *
  * Port of the Genie-TTS Python pipeline verified on desktop with the
  * 啥猫 reference (2026-12-21): hubert ssl_content + speaker_encoder
@@ -101,7 +102,7 @@ object JaEngine {
     private fun stageLib(context: Context, store: File, dest: File): File {
         if (!store.exists()) {
             throw IllegalStateException(
-                "日语模型包缺少 ${store.name}，请重新生成下载")
+                "高质量模型包缺少 ${store.name}，请重新生成下载")
         }
         if (!dest.exists() || dest.length() != store.length()) {
             val bytes = store.readBytes()
@@ -235,11 +236,19 @@ object JaEngine {
      * Returns (32k, 16k, windowStartFraction to windowEndFraction).
      */
     fun prepareReference(
-        ref24k: FloatArray,
+        ref24k: FloatArray, denoise: Boolean = true,
     ): Triple<FloatArray, FloatArray, Pair<Float, Float>> {
         val (trimmed, startFrac, endFrac) =
             trimCleanSegment(ref24k, 24000)
-        val denoised = spectralGate(trimmed, 24000, hpHz = 80.0, floor = 0.05f)
+        // Japanese target keeps the measured denoise chain
+        // (hp80/floor0.05, +0.10 speaker cosine on 啥猫）.
+        // Chinese target skips it: on the 狗狗大罗莉 sample
+        // reference denoise cost ~0.10 cosine (2026-12-24
+        // desktop A/B), and the stored reference was already
+        // cleaned once at extraction (RefAudio, 1.1.14).
+        val denoised = if (denoise) {
+            spectralGate(trimmed, 24000, hpHz = 80.0, floor = 0.05f)
+        } else trimmed.copyOf()
         // Gate edge spikes must not pollute hubert/speaker features.
         for (i in denoised.indices) {
             if (!denoised[i].isFinite()) denoised[i] = 0f
@@ -475,11 +484,6 @@ object JaEngine {
 
     // ------------------------------------------------------------ inference
 
-    /**
-     * Generate Japanese speech. [spacedKanaText]/[spacedKanaRef] are
-     * MainActivity.japaneseToRomaji output. [ref24k] is the stored
-     * reference WAV samples. Returns 32kHz samples.
-     */
     /** Append a line to filesDir/ja-engine.log for crash reports. */
     fun log(context: Context, msg: String) {
         try {
@@ -488,35 +492,56 @@ object JaEngine {
         } catch (e: Exception) {}
     }
 
+    /**
+     * Generate speech with the GPT-SoVITS true-clone pipeline.
+     * Japanese (1.1.5) and, since 1.1.15, Chinese high-quality
+     * mode share this path; the caller supplies phonemes for
+     * both target and reference (JaG2p / ZhG2p), so language
+     * specifics stay outside the engine:
+     *  - [denoiseRef]: Japanese target true (measured +0.10
+     *    cosine), Chinese target false (measured -0.10).
+     *  - [refPhonemeCap]: 80 Japanese (~10 phonemes/sec of the
+     *    8s window), 96 Chinese (8s at ~5.5 chars/sec is
+     *    ~88 pinyin phonemes; the old 80 cap truncated the
+     *    prompt tail and misaligned it with the audio).
+     *  - [extraRefs24k]: additional reference segments of the
+     *    same voice; their speaker embeddings are averaged
+     *    with the primary segment's (desktop: multi-segment
+     *    average 0.723 vs single 0.72 cosine). Prompt audio /
+     *    phonemes / ssl still come from the primary segment.
+     * Returns 32kHz samples. Throws on failure (caller falls
+     * back to ZipVoice for Chinese; Japanese has no fallback).
+     */
     @Synchronized
-    fun generate(
+    fun generateGpt(
         context: Context,
         modelDir: File,
-        spacedKanaText: String,
+        targetPhonemes: LongArray,
+        refPhonemes: LongArray,
         ref24k: FloatArray,
-        spacedKanaRef: String,
+        extraRefs24k: List<FloatArray>,
         voiceKey: String,
+        denoiseRef: Boolean,
+        refPhonemeCap: Int,
+        label: String,
         onStatus: (String) -> Unit,
     ): FloatArray {
         val env = environment(context, modelDir)
         val ref = referenceFeatures(
-            context, env, modelDir, ref24k, spacedKanaRef, voiceKey,
-            onStatus)
-
-        // Genie prepends 。 to avoid dropping the first sentence.
-        val textPhonemes = JaG2p.phonemeIds("。$spacedKanaText")
-        if (textPhonemes.isEmpty()) {
-            throw IllegalStateException("日语文案没有可读的假名")
+            context, env, modelDir, ref24k, extraRefs24k,
+            refPhonemes, voiceKey, denoiseRef, refPhonemeCap,
+            label, onStatus)
+        if (targetPhonemes.isEmpty()) {
+            throw IllegalStateException("${label}文案没有可读的文字")
         }
-
-        onStatus("正在生成日语（真克隆模型，稍等）…")
+        onStatus("正在生成${label}（真克隆模型，稍等）…")
         // Quantized VITS occasionally emits NaN/near-silence; that
         // used to become a silent MP3 reported as success （播放不了）.
         // Validate content and retry once (sampling is stochastic).
         var lastError: Exception? = null
         for (attempt in 0..1) {
             try {
-                val audio = generateOnce(env, modelDir, ref, textPhonemes)
+                val audio = generateOnce(env, modelDir, ref, targetPhonemes)
                 var peak = 0f; var sumSq = 0.0; var bad = 0
                 for (v in audio) {
                     if (!v.isFinite()) bad++
@@ -528,11 +553,11 @@ object JaEngine {
                 }
                 val rms = if (audio.isEmpty()) 0.0
                     else kotlin.math.sqrt(sumSq / audio.size)
-                log(context, "ja attempt=$attempt n=${audio.size} " +
+                log(context, "gpt $label attempt=$attempt n=${audio.size} " +
                     "peak=$peak rms=$rms nonFinite=$bad")
                 if (audio.size < 3200 || peak < 0.01f || rms < 0.001) {
                     throw IllegalStateException(
-                        "日语生成异常（近静音），请重试")
+                        "${label}生成异常（近静音），请重试")
                 }
                 // Sanitize + clamp any residual outliers.
                 for (i in audio.indices) {
@@ -542,10 +567,10 @@ object JaEngine {
                 return audio
             } catch (e: Exception) {
                 lastError = e
-                log(context, "ja attempt=$attempt failed: ${e.message}")
+                log(context, "gpt $label attempt=$attempt failed: ${e.message}")
             }
         }
-        throw lastError ?: IllegalStateException("日语生成失败，请重试")
+        throw lastError ?: IllegalStateException("${label}生成失败，请重试")
     }
 
     private fun generateOnce(
@@ -561,7 +586,7 @@ object JaEngine {
         }
         val pred = semantic.copyOf(end)
         if (pred.isEmpty()) {
-            throw IllegalStateException("日语生成失败，请重试")
+            throw IllegalStateException("生成失败，请重试")
         }
 
         loadSession(env, modelDir, "vits_f16c.onnx").use { loaded ->
@@ -588,24 +613,19 @@ object JaEngine {
     private fun referenceFeatures(
         context: Context,
         env: OrtEnvironment, modelDir: File, ref24k: FloatArray,
-        spacedKanaRef: String, voiceKey: String,
+        extraRefs24k: List<FloatArray>,
+        refPhonemesIn: LongArray, voiceKey: String,
+        denoiseRef: Boolean, refPhonemeCap: Int, label: String,
         onStatus: (String) -> Unit,
     ): RefFeatures {
-        val key = voiceKey + "|" + spacedKanaRef
+        val key = voiceKey + "|" + denoiseRef + "|" + refPhonemeCap +
+            "|" + refPhonemesIn.contentHashCode() +
+            "|" + extraRefs24k.size
         refCache?.let { if (it.key == key) return it }
-        onStatus("正在分析参考声音（日语克隆）…")
-        val (ref32, ref16, window) = prepareReference(ref24k)
-        // Cross-language prompt: kana reference -> Japanese
-        // phonemes; Chinese reference (no kana) -> pinyin
-        // phonemes via the ZipVoice lexicon. GPT-SoVITS supports
-        // zh prompt + ja target, so Chinese voices are not
-        // blocked from Japanese generation.
-        val hasKana = spacedKanaRef.any { it in '\u3040'..'\u30ff' }
-        var refPhonemes = if (hasKana) {
-            JaG2p.phonemeIds(spacedKanaRef)
-        } else {
-            ZhG2p.phonemeIds(context, spacedKanaRef)
-        }
+        onStatus("正在分析参考声音（${label}克隆）…")
+        val (ref32, ref16, window) =
+            prepareReference(ref24k, denoiseRef)
+        var refPhonemes = refPhonemesIn
         if (refPhonemes.isEmpty()) {
             throw IllegalStateException(
                 "参考文字无法识别读音，请把参考文字改成实际说的话再试")
@@ -613,8 +633,7 @@ object JaEngine {
         // Slice prompt phonemes to the same span as the audio
         // window (proportional by offset): audio/phoneme
         // misalignment leaks prompt text and hurts similarity
-        // (desktop sweep 2026-12-21). Cap ~10 phonemes/sec of
-        // window (8s -> 80; aligned 7.8s/79 was the best).
+        // (desktop sweep 2026-12-21).
         run {
             val n = refPhonemes.size
             val from = (window.first * n).toInt().coerceIn(0, n)
@@ -623,9 +642,8 @@ object JaEngine {
             if (to > from) {
                 refPhonemes = refPhonemes.copyOfRange(from, to)
             }
-            val cap = 80
-            if (refPhonemes.size > cap) {
-                refPhonemes = refPhonemes.copyOf(cap)
+            if (refPhonemes.size > refPhonemeCap) {
+                refPhonemes = refPhonemes.copyOf(refPhonemeCap)
             }
         }
         // hubert ssl_content [1,768,T]
@@ -639,15 +657,40 @@ object JaEngine {
             }
             input.close()
         }
-        // speaker_encoder sv_emb [1,20480]
+        // speaker_encoder sv_emb [1,20480], averaged over the
+        // primary + extra reference segments when present.
         val svEmb: FloatArray
         loadSession(env, modelDir, "speaker_f16c.onnx").use { loaded ->
-            val input = floatTensor(
-                env, ref16, longArrayOf(1, ref16.size.toLong()))
-            loaded.session.run(mapOf("waveform" to input)).use { r ->
-                svEmb = floatOut(r, 0)
+            fun embed(ref16k: FloatArray): FloatArray {
+                val input = floatTensor(
+                    env, ref16k, longArrayOf(1, ref16k.size.toLong()))
+                val out = loaded.session.run(
+                    mapOf("waveform" to input)).use { r ->
+                    floatOut(r, 0)
+                }
+                input.close()
+                return out
             }
-            input.close()
+            val acc = embed(ref16)
+            var count = 1
+            for (extra in extraRefs24k) {
+                try {
+                    val (_, extra16, _) =
+                        prepareReference(extra, denoiseRef)
+                    val emb = embed(extra16)
+                    if (emb.size == acc.size) {
+                        for (i in acc.indices) acc[i] += emb[i]
+                        count++
+                    }
+                } catch (e: Exception) {
+                    log(context, "extra ref embed failed: ${e.message}")
+                }
+            }
+            if (count > 1) {
+                for (i in acc.indices) acc[i] /= count
+                log(context, "sv_emb averaged over $count segments")
+            }
+            svEmb = acc
         }
         // prompt_encoder ge / ge_advanced
         val ge: FloatArray; val geAdvanced: FloatArray

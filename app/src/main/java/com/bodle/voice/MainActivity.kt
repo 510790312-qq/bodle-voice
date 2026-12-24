@@ -864,6 +864,11 @@ class MainActivity : ComponentActivity() {
             prefs().edit().putInt("quality_steps", qualitySteps).apply()
             resetFabToGenerate()
         }))
+        optionCard.addView(label(
+            "高质量：中文/日语真克隆（首次需下载约462MB模型），英文用快速模式；快速：中文/英文快速生成，日语仍真克隆。",
+            12.5f, color = subColor()).apply {
+            setPadding(dp(2), dp(6), dp(2), 0)
+        })
         val speedTitleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2304,7 +2309,7 @@ class MainActivity : ComponentActivity() {
         setStatus("模型下载好了，正在加载…")
     }
 
-    /** Japanese clone model pack (~462MB, ja-model-v3) on first Japanese use. */
+    /** GPT-SoVITS model pack (~462MB, ja-model-v3) on first 高质量 use. */
     private fun ensureJaModel(): File {
         val mirror = prefs().getString("update_mirror", "")?.trim() ?: ""
         downloadingModel = true
@@ -3719,6 +3724,10 @@ class MainActivity : ComponentActivity() {
             // Kana segment: GPT-SoVITS true clone instead of
             // ZipVoice; text keeps the raw Japanese.
             val isJapanese: Boolean = false,
+            // GPT-SoVITS true clone (Japanese always; Chinese in
+            // 高质量 mode). English / standalone sounds stay on
+            // ZipVoice even in 高质量 mode.
+            val useGpt: Boolean = false,
         ) : GenJob()
         object Pause : GenJob()
     }
@@ -3765,7 +3774,132 @@ class MainActivity : ComponentActivity() {
         return out.ifEmpty { listOf(segment.trim()) }
     }
 
-    private fun parseEmotionJobs(text: String, defaultEmotion: Int): List<GenJob> {
+    /** Split Chinese raw text into <=48-char sentence chunks for GPT. */
+    private fun splitGptZh(segment: String): List<String> {
+        val parts = Regex("[^。！？!?；;…\\n]+[。！？!?；;…]?")
+            .findAll(segment).map { it.value.trim() }
+            .filter { it.any { c -> c.isLetterOrDigit() } }.toList()
+        val out = ArrayList<String>()
+        var cur = ""
+        fun flush() {
+            if (cur.isNotBlank()) out.add(cur.trim())
+            cur = ""
+        }
+        for (part in parts) {
+            if (part.length > 48) {
+                flush()
+                var rest = part
+                while (rest.length > 48) {
+                    var cut = -1
+                    for (i in 47 downTo 20) {
+                        if (rest[i] in "，、；：,") { cut = i; break }
+                    }
+                    if (cut < 0) cut = 47
+                    out.add(rest.substring(0, cut + 1).trim())
+                    rest = rest.substring(cut + 1)
+                }
+                cur = rest
+            } else if (cur.length + part.length > 48) {
+                flush(); cur = part
+            } else {
+                cur += part
+            }
+        }
+        flush()
+        return out.ifEmpty { listOf(segment.trim()) }
+            .filter { it.any { c -> c.isLetterOrDigit() } }
+    }
+
+    /**
+     * Split a Chinese/English run for 高质量 mode into
+     * (text, useGpt) spans: Han spans go to GPT-SoVITS,
+     * English phrases stay on ZipVoice (no English G2P for the
+     * GPT symbol set in-app). A single short/common Latin token
+     * (OK / AI / iPhone) merges into the neighbouring Chinese
+     * span and is read the Chinese way by ZhG2p, so mixed
+     * sentences do not fragment across engines for one word.
+     */
+    private fun splitZhEnSpans(text: String): List<Pair<String, Boolean>> {
+        data class Span(var text: String, var latin: Boolean)
+        val spans = ArrayList<Span>()
+        val tokenRe = Regex(
+            "[A-Za-z]+(?:['\\-][A-Za-z]+)*|\\d+(?:\\.\\d+)?%?|.",
+            RegexOption.DOT_MATCHES_ALL)
+        for (m in tokenRe.findAll(text)) {
+            val tok = m.value
+            val isLatinWord = tok[0] in 'a'..'z' || tok[0] in 'A'..'Z'
+            val isHan = tok[0] in '\u4e00'..'\u9fff' ||
+                tok[0] in '\u3400'..'\u4dbf'
+            when {
+                isLatinWord -> {
+                    val last = spans.lastOrNull()
+                    if (last != null && last.latin) {
+                        last.text += tok
+                    } else spans.add(Span(tok, true))
+                }
+                isHan -> {
+                    val last = spans.lastOrNull()
+                    if (last != null && !last.latin) {
+                        last.text += tok
+                    } else spans.add(Span(tok, false))
+                }
+                else -> {
+                    // Digits / punctuation / spaces attach to the
+                    // span before them (numbers read in that
+                    // span's language); leading ones start a
+                    // Chinese span.
+                    val last = spans.lastOrNull()
+                    if (last != null) last.text += tok
+                    else spans.add(Span(tok, false))
+                }
+            }
+        }
+        // Merge readable single Latin tokens into a neighbouring
+        // Chinese span; a script with no Chinese at all keeps
+        // them Latin (ZipVoice English).
+        if (spans.any { !it.latin && it.text.any { c ->
+                c in '\u4e00'..'\u9fff' } }) {
+            var i = 0
+            while (i < spans.size) {
+                val span = spans[i]
+                val words = span.text.trim()
+                    .split(Regex("\\s+")).filter { it.isNotEmpty() }
+                if (span.latin && words.size == 1 &&
+                    ZhG2p.latinReadable(words[0])) {
+                    val prev = spans.getOrNull(i - 1)
+                    val next = spans.getOrNull(i + 1)
+                    when {
+                        prev != null && !prev.latin -> {
+                            prev.text += span.text
+                            spans.removeAt(i)
+                            continue
+                        }
+                        next != null && !next.latin -> {
+                            next.text = span.text + next.text
+                            spans.removeAt(i)
+                            continue
+                        }
+                    }
+                }
+                i++
+            }
+            // Re-merge adjacent same-type spans after removals.
+            var j = 1
+            while (j < spans.size) {
+                if (spans[j].latin == spans[j - 1].latin) {
+                    spans[j - 1].text += spans[j].text
+                    spans.removeAt(j)
+                } else j++
+            }
+        }
+        return spans
+            .map { it.text.trim() to !it.latin }
+            .filter { it.first.any { c -> c.isLetterOrDigit() } }
+    }
+
+    private fun parseEmotionJobs(
+        text: String, defaultEmotion: Int, highQuality: Boolean,
+    ): List<GenJob> {
         val tagRegex = Regex(
             "\\[(平静|开心|兴奋|笑声|害羞|诱惑|难过|悲伤|生气|愤怒|偷摸|低语|叹息|休息|重点|哼|御姐音|妩媚|停顿)\\]")
         // Tokenize into tag names and the text between them.
@@ -3785,24 +3919,46 @@ class MainActivity : ComponentActivity() {
         var pendingMask = 0 // tags seen since last text (stacking)
         fun addSegment(segment: String, emotion: Int) {
             // Mixed Chinese/Japanese: split into language runs and
-            // route each to its engine (ZipVoice zh/en, GPT-SoVITS
-            // ja), concatenated in order with the usual chunk gap.
-            // Emotion mask carries across runs. Before this, any
-            // kana sent the whole segment to the Japanese engine
-            // and the Chinese part was dropped.
-            val runs = LangRuns.split(segment)
-            val runChunks = runs.map { run ->
-                run to if (run.isJapanese) splitJapanese(run.text)
-                    else splitText(run.text)
-            }.filter { it.second.isNotEmpty() }
-            val totalChunks = runChunks.sumOf { it.second.size }
-            // [哼]/[叹息] prefix sound: emotionText prepends 哼，/
+            // route each to its engine, concatenated in order with
+            // the usual chunk gap. Emotion mask carries across
+            // runs. Japanese always uses GPT-SoVITS; Chinese uses
+            // it in 高质量 mode and ZipVoice in 快速 mode; English
+            // phrases stay on ZipVoice either way.
+            data class Chunk(
+                val text: String, val isJapanese: Boolean,
+                val useGpt: Boolean, val hasLaughter: Boolean,
+            )
+            val chunks = ArrayList<Chunk>()
+            for (run in LangRuns.split(segment)) {
+                if (run.isJapanese) {
+                    for (chunk in splitJapanese(run.text)) {
+                        chunks.add(Chunk(chunk, true, true, false))
+                    }
+                } else if (highQuality) {
+                    for ((spanText, useGpt) in splitZhEnSpans(run.text)) {
+                        val parts = if (useGpt) splitGptZh(spanText)
+                            else splitText(spanText)
+                        val laughter = parts.any { it.contains('哈') }
+                        for (chunk in parts) {
+                            chunks.add(Chunk(
+                                chunk, false, useGpt, laughter))
+                        }
+                    }
+                } else {
+                    val parts = splitText(run.text)
+                    val laughter = parts.any { it.contains('哈') }
+                    for (chunk in parts) {
+                        chunks.add(Chunk(chunk, false, false, laughter))
+                    }
+                }
+            }
+            // [哼]/[叹息] prefix sound: emotionText prepends 哼，
             // 唉， to the first ZipVoice chunk, but when Japanese
             // comes first that chunk is GPT-SoVITS and the prefix
             // never sounded. Insert it as its own ZipVoice job in
             // front, so both language orders start with the sound.
             val prefixInserted =
-                runChunks.firstOrNull()?.first?.isJapanese == true &&
+                chunks.firstOrNull()?.isJapanese == true &&
                     emotion and ((1 shl 15) or (1 shl 12)) != 0
             if (prefixInserted) {
                 for (idx in listOf(15, 12)) {
@@ -3813,19 +3969,14 @@ class MainActivity : ComponentActivity() {
                         hasLaughter = false))
                 }
             }
-            var chunkIndex = 0
-            for ((run, chunks) in runChunks) {
-                val hasLaughter = !run.isJapanese &&
-                    chunks.any { it.contains('哈') }
-                for (chunk in chunks) {
-                    jobs.add(GenJob.Speech(
-                        chunk, emotion,
-                        isFirst = chunkIndex == 0 && !prefixInserted,
-                        isLast = chunkIndex == totalChunks - 1,
-                        hasLaughter = hasLaughter,
-                        isJapanese = run.isJapanese))
-                    chunkIndex++
-                }
+            chunks.forEachIndexed { index, chunk ->
+                jobs.add(GenJob.Speech(
+                    chunk.text, emotion,
+                    isFirst = index == 0 && !prefixInserted,
+                    isLast = index == chunks.lastIndex,
+                    hasLaughter = chunk.hasLaughter,
+                    isJapanese = chunk.isJapanese,
+                    useGpt = chunk.useGpt))
             }
         }
         fun flushStandalone(mask: Int) {
@@ -3896,6 +4047,120 @@ class MainActivity : ComponentActivity() {
         return jobs
     }
 
+
+    /**
+     * One GPT-SoVITS segment (Japanese, or Chinese in 高质量
+     * mode) at 24kHz, peak-normalised like the old Japanese
+     * path. Chinese additionally gets WSOLA tempo correction
+     * toward the reference speech rate, with the speed slider
+     * and emotion multiplier stacked on top; Japanese keeps
+     * its measured parameters untouched (no tempo, denoise on,
+     * 80-phoneme prompt cap).
+     */
+    private fun generateGptSegment(
+        job: GenJob.Speech,
+        gptDir: File,
+        refRaw: FloatArray,
+        extraRefs: List<FloatArray>,
+        refPhonemes: LongArray,
+        refRate: Double,
+        baseSpeed: Float,
+        voice: Voice,
+    ): FloatArray {
+        val voiceKey = voice.assetPath +
+            voice.extraRefPaths.joinToString("|", prefix = "|")
+        val audio32: FloatArray
+        var hanMapped = 0
+        if (job.isJapanese) {
+            // Genie prepends 。 to avoid dropping the first
+            // sentence (unchanged Japanese behaviour).
+            val phonemes = JaG2p.phonemeIds(
+                "。" + japaneseToRomaji(job.text))
+            if (phonemes.isEmpty()) {
+                throw IllegalStateException("日语文案没有可读的假名")
+            }
+            audio32 = JaEngine.generateGpt(
+                this, gptDir,
+                targetPhonemes = phonemes,
+                refPhonemes = refPhonemes,
+                ref24k = refRaw,
+                extraRefs24k = extraRefs,
+                voiceKey = voiceKey,
+                denoiseRef = true,
+                refPhonemeCap = 80,
+                label = "日语",
+                onStatus = { setStatus(it) })
+        } else {
+            val text = emotionText(
+                job.text, job.emotion,
+                isFirst = job.isFirst, isLast = job.isLast,
+                hasLaughter = job.hasLaughter)
+            val result = ZhG2p.analyze(this, text)
+            hanMapped = result.hanMapped
+            if (result.dropped.isNotEmpty()) {
+                JaEngine.log(this,
+                    "zh g2p dropped '${result.dropped}' " +
+                        "(${result.hanMapped}/${result.hanTotal} han) " +
+                        "in '${job.text.take(40)}'")
+            }
+            if (result.phonemeIds.isEmpty() || hanMapped == 0) {
+                throw IllegalStateException("中文文案没有可读的汉字")
+            }
+            // Too many unmapped chars would silently lose words;
+            // fall back to ZipVoice for this segment instead.
+            if (result.dropped.length >= 2 &&
+                result.dropped.length * 3 > result.hanTotal) {
+                throw IllegalStateException(
+                    "文案里生僻字太多（${result.dropped}）")
+            }
+            audio32 = JaEngine.generateGpt(
+                this, gptDir,
+                targetPhonemes = result.phonemeIds,
+                refPhonemes = refPhonemes,
+                ref24k = refRaw,
+                extraRefs24k = extraRefs,
+                voiceKey = voiceKey,
+                denoiseRef = false,
+                refPhonemeCap = 96,
+                label = "中文",
+                onStatus = { setStatus(it) })
+        }
+        var samples = JaEngine.resample(audio32, 32000, 24000)
+        if (!job.isJapanese) {
+            // Tempo: match the reference rate first (GPT output
+            // ran ~25% slow on the desktop sample), then the
+            // slider and emotion multipliers stack on top.
+            val actualRate = if (samples.isNotEmpty()) {
+                hanMapped / (samples.size / 24000.0)
+            } else 0.0
+            val match = Tempo.matchFactor(refRate, actualRate)
+            val total = (match * baseSpeed *
+                emotionSpeedMultiplier(job.emotion))
+                .coerceIn(0.5f, 1.75f)
+            JaEngine.log(this,
+                "zh tempo refRate=$refRate actualRate=$actualRate " +
+                    "match=$match total=$total")
+            if (kotlin.math.abs(total - 1f) > 0.03f) {
+                samples = Tempo.timeStretch(samples, 24000, total)
+            }
+        }
+        // VITS level varies and every later stage only turns
+        // down; normalize to peak 0.85 (max +24dB) before
+        // emotion DSP so quiet takes are actually audible.
+        var pk = 0f
+        for (v in samples) {
+            if (v.isFinite()) {
+                val a = kotlin.math.abs(v)
+                if (a > pk) pk = a
+            }
+        }
+        if (pk > 0.001f && pk < 0.85f) {
+            val g = minOf(0.85f / pk, 16f)
+            for (i in samples.indices) samples[i] *= g
+        }
+        return samples
+    }
+
     // Set when script/voice/speed/mode/effect changes while a
     // generation is running: the finished audio no longer matches
     // the UI, so it must not turn the FAB into ▶.
@@ -3957,7 +4222,8 @@ class MainActivity : ComponentActivity() {
         // inline [情绪] tags override it per segment. Emotion speed
         // multipliers stack on the slider speed for this run only
         // (saved per-voice speed is untouched).
-        val jobs = parseEmotionJobs(text, emotionPreset)
+        val jobs = parseEmotionJobs(
+            text, emotionPreset, highQuality = qualitySteps != 4)
         val speechJobs = jobs.filterIsInstance<GenJob.Speech>()
         if (speechJobs.isEmpty()) {
             toast("先输入要配音的文字")
@@ -4000,16 +4266,35 @@ class MainActivity : ComponentActivity() {
             try {
                 ensureEngineLibs()
                 val hasJapanese = speechJobs.any { it.isJapanese }
-                val hasZipVoice = speechJobs.any { !it.isJapanese }
-                // Japanese-only scripts skip the ZipVoice model
-                // download; mixed scripts fetch both packs.
+                val hasGpt = speechJobs.any { it.useGpt }
+                val hasZipVoice = speechJobs.any { !it.useGpt }
+                val highQuality = steps != 4
+                // GPT-only scripts skip the ZipVoice model
+                // download; mixed scripts fetch both packs. A GPT
+                // failure falls back per segment (below), which
+                // downloads the ZipVoice model lazily then.
                 if (hasZipVoice) ensureModelDownloaded()
-                val jaDir = if (hasJapanese) ensureJaModel() else null
-                if (hasJapanese) {
-                    // Free ZipVoice + ASR sessions before the
-                    // Japanese model loads: together they held
-                    // several hundred MB and OOMed generation.
-                    // ZipVoice reloads lazily for mixed scripts.
+                var gptDir: File? = null
+                var gptNotice: String? = null
+                if (hasGpt) {
+                    try {
+                        gptDir = ensureJaModel()
+                    } catch (e: Throwable) {
+                        if (e is InterruptedException) throw e
+                        // Japanese has no fallback engine; Chinese
+                        // 高质量 falls back to ZipVoice with a
+                        // notice instead of failing the take.
+                        if (hasJapanese) throw e
+                        JaEngine.log(this@MainActivity,
+                            "gpt model unavailable, fallback: ${e.message}")
+                        gptNotice = "高质量模型没下载好，已改用快速模式生成。"
+                    }
+                }
+                if (gptDir != null) {
+                    // Free ZipVoice + ASR sessions before the GPT
+                    // model loads: together they held several
+                    // hundred MB and OOMed generation. ZipVoice
+                    // reloads lazily for a following segment.
                     try { tts?.release() } catch (e: Exception) {}
                     tts = null
                     Asr.release()
@@ -4021,11 +4306,39 @@ class MainActivity : ComponentActivity() {
                 // reference text covers the whole clip). Voices
                 // extracted before 1.1.14 carry their source noise
                 // floor, which the model reproduced as 电流音.
-                // Japanese keeps the raw clip; JaEngine denoises
-                // with its own measured parameters.
+                // GPT keeps the raw clip; JaEngine decides on
+                // reference denoise per target language.
                 val ref = cleanReferenceCache.getOrPut(voice.assetPath) {
                     RefAudio.clean(refRaw, selectWindow = false)
                 }
+                // Extra reference segments (multi-segment
+                // embedding average); old voices have none.
+                val extraRefs = voice.extraRefPaths.mapNotNull { path ->
+                    try { readReferenceWav(path) }
+                    catch (e: Exception) { null }
+                }
+                // Reference phonemes by reference script: kana ->
+                // Japanese, otherwise Chinese pinyin. A Chinese
+                // voice can speak Japanese and vice versa.
+                val refHasKana = voice.referenceText.any {
+                    it in '\u3040'..'\u30ff' }
+                val refPhonemes = if (refHasKana) {
+                    JaG2p.phonemeIds(
+                        japaneseToRomaji(voice.referenceText))
+                } else {
+                    ZhG2p.phonemeIds(this@MainActivity, voice.referenceText)
+                }
+                // Reference speech rate (Han chars/sec) for GPT
+                // Chinese tempo matching; 0 = unknown (Japanese
+                // reference, or text too short to trust).
+                val refHanChars = voice.referenceText.count {
+                    it in '\u4e00'..'\u9fff' }
+                val refSeconds = refRaw.size / 24000.0
+                val refRate = if (!refHasKana && refHanChars >= 8 &&
+                    refSeconds >= 2.0) {
+                    refHanChars / refSeconds
+                } else 0.0
+                var englishNotice = false
                 val all = ArrayList<Float>()
                 var sampleRate = 24000
                 var speechIndex = 0
@@ -4048,63 +4361,53 @@ class MainActivity : ComponentActivity() {
                             val emoTag = emoLabel(job.emotion)
                                 .let { if (it.isEmpty()) "" else "（$it）" }
                             setStatus("正在生成第 $speechIndex/${speechJobs.size} 段$emoTag…\n「${job.text.take(40)}」")
-                            val segmentSamples: FloatArray
-                            if (job.isJapanese) {
-                                // Mixed script, Chinese segment first:
-                                // ZipVoice was lazily reloaded above and
-                                // would sit in memory through the
-                                // Japanese model load (the 1.1.9 OOM).
-                                // Release it; a later Chinese segment
-                                // reloads it via ensureEngine().
+                            var segmentSamples: FloatArray? = null
+                            if (job.useGpt && gptDir != null) {
+                                // Mixed script: ZipVoice would sit
+                                // in memory through the GPT model
+                                // load (the 1.1.9 OOM). Release it;
+                                // a later ZipVoice segment reloads
+                                // it via ensureEngine().
                                 if (engine != null) {
                                     try { engine!!.release() } catch (e: Exception) {}
                                     engine = null
                                     tts = null
                                     System.gc()
                                 }
-                                // GPT-SoVITS true clone @32kHz,
-                                // resampled into the 24kHz take.
-                                // Emotion punctuation injection is
-                                // ZipVoice-specific; DSP below still
-                                // applies. Speed slider does not
-                                // apply (no length-scale input).
-                                val ja = JaEngine.generate(
-                                    this@MainActivity, jaDir!!,
-                                    spacedKanaText =
-                                        japaneseToRomaji(job.text),
-                                    ref24k = refRaw,
-                                    spacedKanaRef =
-                                        japaneseToRomaji(voice.referenceText),
-                                    voiceKey = voice.assetPath,
-                                    onStatus = { setStatus(it) })
-                                segmentSamples =
-                                    JaEngine.resample(ja, 32000, 24000)
-                                // VITS level varies and every later
-                                // stage only turns down; normalize
-                                // the Japanese segment to peak 0.85
-                                // (max +24dB) before emotion DSP so
-                                // quiet takes are actually audible.
-                                run {
-                                    var pk = 0f
-                                    for (v in segmentSamples) {
-                                        if (v.isFinite()) {
-                                            val a = kotlin.math.abs(v)
-                                            if (a > pk) pk = a
-                                        }
-                                    }
-                                    if (pk > 0.001f && pk < 0.85f) {
-                                        val g = minOf(0.85f / pk, 16f)
-                                        for (i in segmentSamples.indices) {
-                                            segmentSamples[i] *= g
-                                        }
-                                    }
+                                try {
+                                    segmentSamples = generateGptSegment(
+                                        job, gptDir, refRaw, extraRefs,
+                                        refPhonemes, refRate, baseSpeed,
+                                        voice)
+                                } catch (e: Throwable) {
+                                    if (e is InterruptedException) throw e
+                                    // Japanese: no fallback, surface
+                                    // the failure. Chinese 高质量：
+                                    // fall back to ZipVoice for this
+                                    // segment and say so; never fake
+                                    // a GPT success.
+                                    if (job.isJapanese) throw e
+                                    JaEngine.log(this@MainActivity,
+                                        "gpt zh segment fallback: " +
+                                            "${e.javaClass.name}: ${e.message}")
+                                    gptNotice =
+                                        "高质量生成失败，已改用快速模式生成。"
+                                    segmentSamples = null
                                 }
-                                // Sessions already closed per stage;
-                                // prompt a GC so direct buffers are
-                                // back before ZipVoice reloads for a
-                                // following Chinese segment.
                                 System.gc()
-                            } else {
+                            }
+                            if (segmentSamples == null) {
+                                if (highQuality && !job.useGpt &&
+                                    job.text.any {
+                                        it in 'a'..'z' || it in 'A'..'Z'
+                                    } && job.text.none {
+                                        it in '\u4e00'..'\u9fff'
+                                    }) {
+                                    englishNotice = true
+                                }
+                                // Fallback path may need the
+                                // ZipVoice model downloaded first.
+                                ensureModelDownloaded()
                                 val gen = GenerationConfig(
                                     silenceScale = 0.2f,
                                     speed = (baseSpeed *
@@ -4133,15 +4436,16 @@ class MainActivity : ComponentActivity() {
                             // DSP per segment so mixed emotions each get
                             // their own pitch/gain/whisper treatment;
                             // edge fades stop boundary clicks.
-                            for (i in segmentSamples.indices) {
-                                val v = segmentSamples[i]
-                                segmentSamples[i] =
+                            val seg = segmentSamples!!
+                            for (i in seg.indices) {
+                                val v = seg[i]
+                                seg[i] =
                                     if (v.isFinite())
                                         v.coerceIn(-2f, 2f) else 0f
                             }
                             val segment = applyEmotionAudio(
                                 trimSegmentArtifacts(
-                                    segmentSamples, sampleRate,
+                                    seg, sampleRate,
                                     skipHead = job.text.trim() in
                                         listOf("哈哈", "唉…", "唉", "哼")),
                                 job.emotion)
@@ -4150,6 +4454,10 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                val generationNotice = listOfNotNull(
+                    gptNotice,
+                    if (englishNotice) "英文段用快速模式生成。" else null,
+                ).joinToString("").ifEmpty { null }
                 // 音效混响 on the whole take (酒吧 randomises per run),
                 // then DC block + gentle top-end lowpass + peak ceiling
                 // + edge fades: the anti-电流音 final chain.
@@ -4228,8 +4536,10 @@ class MainActivity : ComponentActivity() {
                         "生成期间改过文案/设置，这是改之前的音频；" +
                             "点✨按新设置重新生成，播放/分享仍是这一条。"
                     } else "点 ▶ 播放，长按下载。"
-                    setStatus("生成好了$emoTag（${effectNames[effect]}音效）：" +
-                        "%.1f 秒音频，用了 %d 秒。$tail".format(seconds, took))
+                    setStatus(("生成好了$emoTag（${effectNames[effect]}音效）：" +
+                        "%.1f 秒音频，用了 %d 秒。$tail")
+                        .format(seconds, took) +
+                        (generationNotice?.let { "\n$it" } ?: ""))
                 }
             } catch (e: Throwable) {
                 // UnsatisfiedLinkError / OutOfMemoryError are Errors,
@@ -4803,12 +5113,23 @@ class MainActivity : ComponentActivity() {
                 val o = arr.optJSONObject(i) ?: continue
                 val path = o.optString("path")
                 if (path.isNotEmpty() && File(path).exists()) {
+                    val extras = ArrayList<String>()
+                    val extraArr = o.optJSONArray("extra_refs")
+                    if (extraArr != null) {
+                        for (k in 0 until extraArr.length()) {
+                            val p = extraArr.optString(k)
+                            if (p.isNotEmpty() && File(p).exists()) {
+                                extras.add(p)
+                            }
+                        }
+                    }
                     custom.add(Voice(
                         o.optString("name"), path, o.optString("text"),
                         o.optString("avatar"), o.optString("emotion"),
                         o.optString("douyin_url"),
                         o.optString("douyin_sec_uid"),
-                        o.optString("douyin_uid")))
+                        o.optString("douyin_uid"),
+                        extras))
                 }
             }
         } catch (e: Exception) { /* ignore */ }
@@ -4999,7 +5320,7 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread { statusView.text = "正在提取声音…" }
                 val dir = File(filesDir, "voices").apply { mkdirs() }
                 val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
-                Douyin.extractReferenceWav(cache, wav)
+                val extraWavs = Douyin.extractReferenceWav(cache, wav)
                 // Save the Douyin author's avatar for the voice card.
                 val avatarFile = video.avatarUrl?.let { url ->
                     try {
@@ -5016,7 +5337,8 @@ class MainActivity : ComponentActivity() {
                     statusView.text = if (asrError != null) {
                         "声音已提取，但识别失败：$asrError。参考文字请手动填写视频里说的话。"
                     } else "声音已提取，确认名字和参考文字后添加。"
-                    showExtractSheet(video, wav, heard, statusView, avatarFile)
+                    showExtractSheet(video, wav, heard, statusView, avatarFile,
+                        extraWavs)
                 }
             } catch (e: Exception) {
                 runOnUiThread { statusView.text = "提取失败：${e.message}" }
@@ -5026,8 +5348,9 @@ class MainActivity : ComponentActivity() {
 
     private fun showExtractSheet(
         video: DouyinVideo, wav: File, heardText: String, statusView: TextView,
-        avatarFile: File? = null,
+        avatarFile: File? = null, extraWavs: List<File> = emptyList(),
     ) = showVoiceSheet(video.author, wav, heardText, statusView, avatarFile,
+        extraWavs = extraWavs,
         // Long-press jumps to the author's Douyin homepage first;
         // video page / original share link only as fallback.
         douyinUrl = video.authorUrl.ifEmpty { video.pageUrl }
@@ -5221,6 +5544,7 @@ class MainActivity : ComponentActivity() {
         defaultName: String, wav: File, heardText: String, statusView: TextView,
         avatarFile: File? = null, douyinUrl: String = "",
         douyinSecUid: String = "", douyinUid: String = "",
+        extraWavs: List<File> = emptyList(),
     ) {
         var chosenEmotion = analyzeEmotion(wav, heardText)
         val green = accentColor()
@@ -5357,6 +5681,11 @@ class MainActivity : ComponentActivity() {
                         put("douyin_uid", douyinUid)
                     }
                     if (avatarFile != null) put("avatar", avatarFile.absolutePath)
+                    if (extraWavs.isNotEmpty()) {
+                        put("extra_refs", org.json.JSONArray().apply {
+                            for (f in extraWavs) put(f.absolutePath)
+                        })
+                    }
                 })
                 // New voice becomes the selected one right away. Index
                 // in the filtered allVoices() list (stale entries whose
@@ -5400,7 +5729,10 @@ class MainActivity : ComponentActivity() {
                 if (darkMode) Color.parseColor("#232327") else Color.parseColor("#EFF0F4"),
                 28, strokeColor())
             stateListAnimator = null
-            setOnClickListener { dialog.dismiss(); wav.delete(); avatarFile?.delete() }
+            setOnClickListener {
+                dialog.dismiss(); wav.delete(); avatarFile?.delete()
+                extraWavs.forEach { it.delete() }
+            }
         }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(12) })
         dialog = android.app.Dialog(this).apply {
             setContentView(content)
@@ -5550,11 +5882,15 @@ class MainActivity : ComponentActivity() {
         // Same cleanup as extracted references: best window,
         // denoise, RMS normalize (peak normalize lifted the
         // room-noise floor into the prompt as 电流音）.
-        val segment = RefAudio.clean(
-            samples.toFloatArray(), selectWindow = true)
+        val segments = RefAudio.cleanSegments(
+            samples.toFloatArray(), maxSegments = 4)
         val dir = File(filesDir, "voices").apply { mkdirs() }
         val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
-        writePcmWav(wav, segment)
+        writePcmWav(wav, segments.first())
+        val extraWavs = segments.drop(1).mapIndexed { index, segment ->
+            File(dir, wav.nameWithoutExtension + "-x${index + 1}.wav")
+                .also { writePcmWav(it, segment) }
+        }
         runOnUiThread {
             if (dialog.isShowing) dialog.dismiss()
             statusView.text = "录音完成，正在识别说的话…"
@@ -5564,7 +5900,8 @@ class MainActivity : ComponentActivity() {
             statusView.text = if (asrError != null) {
                 "识别失败：$asrError。参考文字请手动填写你说的话。"
             } else "确认名字和参考文字后添加音色。"
-            showVoiceSheet("我的录音", wav, heard, statusView)
+            showVoiceSheet("我的录音", wav, heard, statusView,
+                extraWavs = extraWavs)
         }
     }
 
@@ -5609,7 +5946,7 @@ class MainActivity : ComponentActivity() {
                 } ?: throw IllegalStateException("打不开这个文件")
                 val dir = File(filesDir, "voices").apply { mkdirs() }
                 val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
-                Douyin.extractReferenceWav(src, wav)
+                val extraWavs = Douyin.extractReferenceWav(src, wav)
                 src.delete()
                 runOnUiThread { statusView.text = "正在识别音频里说的话…" }
                 val (heard, asrError) = transcribeForClone(wav, statusView)
@@ -5617,7 +5954,8 @@ class MainActivity : ComponentActivity() {
                     statusView.text = if (asrError != null) {
                         "识别失败：$asrError。参考文字请手动填写音频里说的话。"
                     } else "确认名字和参考文字后添加音色。"
-                    showVoiceSheet("上传音色", wav, heard, statusView)
+                    showVoiceSheet("上传音色", wav, heard, statusView,
+                        extraWavs = extraWavs)
                 }
             } catch (e: Exception) {
                 runOnUiThread { statusView.text = "处理失败：${e.message}，换个 mp3/m4a/wav 文件试试" }
@@ -5665,6 +6003,20 @@ class MainActivity : ComponentActivity() {
                         val avatarFile = File(o.optString("avatar"))
                         val avatarEntry = if (o.optString("avatar").isNotEmpty() &&
                             avatarFile.exists()) "voices/avatar-${voiceFiles.size}.jpg" else ""
+                        val extraEntries = ArrayList<String>()
+                        val extraFiles = ArrayList<File>()
+                        val extraArr = o.optJSONArray("extra_refs")
+                        if (extraArr != null) {
+                            for (k in 0 until extraArr.length()) {
+                                val ef = File(extraArr.optString(k))
+                                if (ef.exists()) {
+                                    extraEntries.add(
+                                        entry.removeSuffix(".wav") +
+                                            "-x${extraEntries.size + 1}.wav")
+                                    extraFiles.add(ef)
+                                }
+                            }
+                        }
                         voicesArr.put(JSONObject().apply {
                             put("name", o.optString("name"))
                             put("text", o.optString("text"))
@@ -5684,9 +6036,16 @@ class MainActivity : ComponentActivity() {
                                     o.optString("douyin_uid"))
                             }
                             if (avatarEntry.isNotEmpty()) put("avatar", avatarEntry)
+                            if (extraEntries.isNotEmpty()) {
+                                put("extra_files",
+                                    org.json.JSONArray(extraEntries))
+                            }
                         })
                         voiceFiles.add(entry to f)
                         if (avatarEntry.isNotEmpty()) voiceFiles.add(avatarEntry to avatarFile)
+                        for (k in extraEntries.indices) {
+                            voiceFiles.add(extraEntries[k] to extraFiles[k])
+                        }
                     }
                 } catch (e: Exception) { /* no custom voices */ }
                 val speeds = JSONObject()
@@ -5832,6 +6191,14 @@ class MainActivity : ComponentActivity() {
                         ?.let { wantedNames.add(it) }
                     vo.optString("avatar").takeIf { it.isNotEmpty() }
                         ?.let { wantedNames.add(it) }
+                    val extraArr = vo.optJSONArray("extra_files")
+                    if (extraArr != null) {
+                        for (k in 0 until extraArr.length()) {
+                            extraArr.optString(k)
+                                .takeIf { it.isNotEmpty() }
+                                ?.let { wantedNames.add(it) }
+                        }
+                    }
                 }
                 contentResolver.openInputStream(uri)?.use { input ->
                     java.util.zip.ZipInputStream(input).use { zip ->
@@ -5868,6 +6235,19 @@ class MainActivity : ComponentActivity() {
                             "custom-${System.currentTimeMillis()}-$i-${suffix++}.wav")
                     }
                     dest.writeBytes(bytes)
+                    val extraPaths = ArrayList<String>()
+                    val extraArr = o.optJSONArray("extra_files")
+                    if (extraArr != null) {
+                        for (k in 0 until extraArr.length()) {
+                            val bytes = wanted[extraArr.optString(k)]
+                                ?: continue
+                            val extraDest = File(dir,
+                                dest.nameWithoutExtension +
+                                    "-x${extraPaths.size + 1}.wav")
+                            extraDest.writeBytes(bytes)
+                            extraPaths.add(extraDest.absolutePath)
+                        }
+                    }
                     val avatarBytes = wanted[o.optString("avatar")]
                     val avatarDest = if (avatarBytes != null) {
                         File(dir, "avatar-${System.currentTimeMillis()}-$i.jpg")
@@ -5890,6 +6270,10 @@ class MainActivity : ComponentActivity() {
                                 o.optString("douyin_uid"))
                         }
                         if (avatarDest != null) put("avatar", avatarDest.absolutePath)
+                        if (extraPaths.isNotEmpty()) {
+                            put("extra_refs",
+                                org.json.JSONArray(extraPaths))
+                        }
                     })
                     existingKeys.add(name + "\u0000" + text)
                     restored++
@@ -5984,6 +6368,10 @@ class MainActivity : ComponentActivity() {
                     val wasSelected = deletedIndex == selectedVoiceIndex
                     prefs().edit().putString("custom_voices", kept.toString()).apply()
                     File(voice.assetPath).delete()
+                    voice.extraRefPaths.forEach {
+                        File(it).delete()
+                        referenceCache.remove(it)
+                    }
                     referenceCache.remove(voice.assetPath)
                     cleanReferenceCache.remove(voice.assetPath)
                     // Drop the favorite/pinned entries and saved speed too,
@@ -6314,6 +6702,9 @@ class MainActivity : ComponentActivity() {
             val douyinUrl: String = "",
             val douyinSecUid: String = "",
             val douyinUid: String = "",
+            // Extra reference segments (1.1.15 multi-segment
+            // embedding average); empty for older voices.
+            val extraRefPaths: List<String> = emptyList(),
         )
 
     }

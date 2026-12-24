@@ -33,8 +33,47 @@ object RefAudio {
      */
     fun clean(x: FloatArray, selectWindow: Boolean): FloatArray {
         if (x.size < SR / 2) return x
-        var seg = if (selectWindow) pickWindow(x) else x
-        seg = JaEngine.spectralGate(seg, SR, hpHz = 70.0, floor = 0.08f)
+        val seg = if (selectWindow) pickWindow(x) else x
+        return cleanSegment(seg)
+    }
+
+    /**
+     * Main segment (identical to clean(selectWindow=true), so
+     * the ASR transcript still aligns) plus up to
+     * [maxSegments]-1 extra clean windows from elsewhere in the
+     * source. Extra segments carry no transcript; generation
+     * averages their speaker embeddings with the main segment's
+     * (1.1.15 multi-segment reference). Short sources return
+     * just the main segment.
+     */
+    fun cleanSegments(
+        x: FloatArray, maxSegments: Int = 4,
+    ): List<FloatArray> {
+        if (x.size < SR / 2) return listOf(x)
+        val main = pickWindowRange(x, emptyList())
+        val out = ArrayList<FloatArray>()
+        out.add(cleanSegment(
+            trimEdges(x.copyOfRange(main.first, main.second))))
+        if (maxSegments <= 1) return out
+        val used = ArrayList<Pair<Int, Int>>()
+        used.add(main.first to main.second)
+        var bestScore = main.third
+        while (out.size < maxSegments) {
+            val next = pickWindowRange(x, used)
+            // Quality gate: an extra window much worse than the
+            // main one (BGM/laughs/long pauses) would drag the
+            // averaged embedding away from the voice.
+            if (next.third < bestScore * 0.55 || next.third <= 0) break
+            used.add(next.first to next.second)
+            out.add(cleanSegment(
+                trimEdges(x.copyOfRange(next.first, next.second))))
+            if (next.third > bestScore) bestScore = next.third
+        }
+        return out
+    }
+
+    private fun cleanSegment(input: FloatArray): FloatArray {
+        var seg = JaEngine.spectralGate(input, SR, hpHz = 70.0, floor = 0.08f)
         // RMS target matches typical ZipVoice prompt level; gain
         // capped so a near-silent clip is not blown up.
         var acc = 0.0
@@ -71,8 +110,23 @@ object RefAudio {
      * SNR but starve the clone of speech, so SNR is log-capped).
      */
     private fun pickWindow(x: FloatArray): FloatArray {
+        val range = pickWindowRange(x, emptyList())
+        return trimEdges(x.copyOfRange(range.first, range.second))
+    }
+
+    /**
+     * Best ~6s speech window range (start, end, score) avoiding
+     * [exclude] ranges. Score -1 when no window fits.
+     */
+    private fun pickWindowRange(
+        x: FloatArray, exclude: List<Pair<Int, Int>>,
+    ): Triple<Int, Int, Double> {
         val winLen = SR * 6
-        if (x.size <= SR * 17 / 2) return trimEdges(x)
+        if (x.size <= SR * 17 / 2) {
+            return if (exclude.isEmpty()) {
+                Triple(0, x.size, 1.0)
+            } else Triple(0, 0, -1.0)
+        }
         val frame = SR / 40 // 25ms
         val frames = x.size / frame
         val fr = DoubleArray(frames)
@@ -86,11 +140,17 @@ object RefAudio {
             fr[f] = sqrt(acc / frame)
         }
         val winFrames = winLen / frame
-        var bestStart = 0
+        var bestStart = -1
         var bestScore = Double.NEGATIVE_INFINITY
         var startF = 0
         val maxStartF = minOf(frames - winFrames, SR * 24 / frame)
         while (startF <= maxStartF) {
+            val candStart = startF * frame
+            val candEnd = candStart + winLen
+            if (exclude.any { candStart < it.second && candEnd > it.first }) {
+                startF += SR / 2 / frame
+                continue
+            }
             val slice = fr.copyOfRange(startF, startF + winFrames)
                 .sortedArray()
             val p10 = slice[(slice.size * 0.10).toInt()]
@@ -118,6 +178,7 @@ object RefAudio {
             }
             startF += SR / 2 / frame
         }
+        if (bestStart < 0) return Triple(0, 0, -1.0)
         // Cut at the quietest 0.3s stretch between 4.5s and 8s
         // into the window: a sentence boundary, not mid-word.
         var end = minOf(x.size, bestStart + SR * 8)
@@ -141,7 +202,15 @@ object RefAudio {
             }
             end = bestCut
         }
-        return trimEdges(x.copyOfRange(bestStart, end))
+        // The 8s end extension must not run into an excluded
+        // (already used) segment.
+        for (excl in exclude) {
+            if (excl.first > bestStart && end > excl.first) {
+                end = excl.first
+            }
+        }
+        if (end - bestStart < SR * 3) return Triple(0, 0, -1.0)
+        return Triple(bestStart, end, bestScore)
     }
 
     /** Trim leading/trailing near-silence, keep 0.1s margins. */

@@ -6,8 +6,8 @@ import java.io.File
 import java.security.MessageDigest
 
 /**
- * GPT-SoVITS Japanese model pack (~462MB), downloaded once on
- * first Japanese generation from the fixed `ja-model-v3` release
+ * GPT-SoVITS model pack (~462MB, ja-model-v3), downloaded
+ * once on first high-quality (Chinese/Japanese) generation from the fixed `ja-model-v3` release
  * into filesDir/ja-model. Same pattern as EngineLibs / ZipVoice
  * model: mirror prefix, multi-thread Downloader via injected
  * lambda, per-file size+SHA-256, .part + rename, mirror failure
@@ -176,7 +176,7 @@ object JaModel {
                     if (total > 0) {
                         val pct = ((baseDone + dl) * 100 / total)
                             .toInt().coerceIn(0, 100)
-                        onStatus("正在下载日语模型 $pct% · " +
+                        onStatus("正在下载高质量克隆模型 $pct% · " +
                             "%.1f MB/s（约 ${total / 1024 / 1024}MB，只下一次）…"
                                 .format(speedBps / 1024.0 / 1024.0))
                     }
@@ -190,22 +190,22 @@ object JaModel {
                         fetch(mirror + url)
                     } catch (e: Exception) {
                         if (isCancelled()) throw e
-                        onStatus("镜像下载失败，改直连下载日语模型…")
+                        onStatus("镜像下载失败，改直连下载高质量克隆模型…")
                         fetch(url)
                     }
                 }
             } catch (e: Exception) {
                 part.delete()
                 if (isCancelled()) {
-                    throw IllegalStateException("已取消日语模型下载")
+                    throw IllegalStateException("已取消高质量模型下载")
                 }
                 throw IllegalStateException(
-                    "日语模型下载失败：${e.message}，检查网络后重试")
+                    "高质量模型下载失败：${e.message}，检查网络后重试")
             }
             if (size > 0 && part.length() != size) {
                 part.delete()
                 throw IllegalStateException(
-                    "日语模型文件校验失败，已删除，请重新生成重试")
+                    "高质量模型文件校验失败，已删除，请重新生成重试")
             }
             if (dest.exists()) dest.delete()
             if (!part.renameTo(dest)) {
@@ -242,7 +242,7 @@ object JaModel {
         // Manifest first: CI-built pack hashes are authoritative.
         var entries = local
         if (entries == null || !ready(context)) {
-            onStatus("正在获取日语模型清单…")
+            onStatus("正在获取高质量模型清单…")
             val tmp = File(d, "$MANIFEST_NAME.new")
             try {
                 fetchOne(MANIFEST_NAME, -1L, tmp, 0L, 0L)
@@ -278,7 +278,7 @@ object JaModel {
                     .optJSONObject("models") == null) {
                 manifestFile.delete()
                 throw IllegalStateException(
-                    "日语模型清单损坏，请重新生成重试")
+                    "高质量模型清单损坏，请重新生成重试")
             }
         }
 
@@ -287,7 +287,7 @@ object JaModel {
             val f = File(d, e.name)
             if (f.exists() && f.length() == e.size) e.size else 0L
         }
-        onStatus("首次日语生成需下载日语克隆模型（约 " +
+        onStatus("首次高质量生成需下载真克隆模型（约 " +
             "${total / 1024 / 1024}MB），下载后离线可用…")
         for (e in files) {
             val dest = File(d, e.name)
@@ -300,13 +300,13 @@ object JaModel {
             if (sha256(dest) != e.sha256) {
                 dest.delete()
                 throw IllegalStateException(
-                    "日语模型文件校验失败，已删除，请重新生成重试")
+                    "高质量模型文件校验失败，已删除，请重新生成重试")
             }
             done += e.size
         }
         verified = true
         cleanupOldPack(d)
-        onStatus("日语模型下载好了，正在加载…")
+        onStatus("高质量模型下载好了，正在加载…")
         return d
     }
 

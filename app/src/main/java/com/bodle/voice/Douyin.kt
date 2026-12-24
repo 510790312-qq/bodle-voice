@@ -279,7 +279,14 @@ object Douyin {
      * Decodes the audio track to a 24 kHz mono PCM16 WAV (first [maxSeconds]
      * seconds), suitable as a voice-clone reference.
      */
-    fun extractReferenceWav(mp4: File, dest: File, maxSeconds: Int = 30) {
+    /**
+     * Extract the main reference segment to [dest] and return
+     * extra segment files (same voice, no transcript) written
+     * beside it for multi-segment embedding averaging.
+     */
+    fun extractReferenceWav(
+        mp4: File, dest: File, maxSeconds: Int = 30,
+    ): List<File> {
         val extractor = MediaExtractor()
         extractor.setDataSource(mp4.absolutePath)
         var track = -1
@@ -358,8 +365,16 @@ object Douyin {
         // Best speech window + denoise + RMS normalize (RefAudio):
         // quiet sources with a high noise floor cloned unlike and
         // hissy under the old first-9.5s peak-normalize route.
-        val segment = RefAudio.clean(at24k, selectWindow = true)
-        writeWav(dest, segment)
+        val segments = RefAudio.cleanSegments(at24k, maxSegments = 4)
+        writeWav(dest, segments.first())
+        val extras = ArrayList<File>()
+        for ((index, segment) in segments.drop(1).withIndex()) {
+            val extra = File(dest.parentFile,
+                dest.nameWithoutExtension + "-x${index + 1}.wav")
+            writeWav(extra, segment)
+            extras.add(extra)
+        }
+        return extras
     }
 
     private fun writeWav(dest: File, samples: FloatArray) {
