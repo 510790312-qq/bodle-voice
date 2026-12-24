@@ -67,6 +67,28 @@ object JaEngine {
     )
     private var refCache: RefFeatures? = null
 
+    /** Drop cached reference features (FT pack re-import/delete). */
+    fun clearRefCache() { refCache = null }
+
+    /**
+     * Dual-directory weights (1.1.16 FT packs): hubert/speaker/
+     * prompt and the ORT libs always come from the ja-model-v3
+     * base dir; t2s/vits come from the FT override dir when the
+     * file is there (its .data sits beside it in model/), else
+     * the base. overrideDir=null = plain base behaviour.
+     */
+    private fun resolveModel(
+        modelDir: File, overrideDir: File?, onnxName: String,
+    ): File {
+        if (overrideDir != null &&
+            (onnxName.startsWith("t2s_") ||
+                onnxName.startsWith("vits"))) {
+            val f = File(overrideDir, onnxName)
+            if (f.exists()) return f
+        }
+        return File(modelDir, onnxName)
+    }
+
     private fun environment(context: Context, modelDir: File): OrtEnvironment {
         env?.let { return it }
         loadJni(context, modelDir)
@@ -148,7 +170,7 @@ object JaEngine {
      * and OOMed phones on v2.
      */
     private fun loadSession(
-        env: OrtEnvironment, modelDir: File, onnxName: String,
+        env: OrtEnvironment, modelFile: File,
     ): LoadedSession {
         val opts = OrtSession.SessionOptions().apply {
             // 2 threads: fewer per-thread arenas/activations;
@@ -166,7 +188,7 @@ object JaEngine {
             } catch (e: Exception) {}
         }
         val session = env.createSession(
-            File(modelDir, onnxName).absolutePath, opts)
+            modelFile.absolutePath, opts)
         return LoadedSession(session)
     }
 
@@ -237,16 +259,23 @@ object JaEngine {
      */
     fun prepareReference(
         ref24k: FloatArray, denoise: Boolean = true,
+        exact: Boolean = false,
     ): Triple<FloatArray, FloatArray, Pair<Float, Float>> {
-        val (trimmed, startFrac, endFrac) =
+        // FT packs ship the exact desktop-validated reference
+        // segment: no clean-window crop, no denoise, full
+        // phonemes. Anything else changes the validated input.
+        val (trimmed, startFrac, endFrac) = if (exact) {
+            Triple(ref24k, 0f, 1f)
+        } else {
             trimCleanSegment(ref24k, 24000)
+        }
         // Japanese target keeps the measured denoise chain
         // (hp80/floor0.05, +0.10 speaker cosine on 啥猫）.
         // Chinese target skips it: on the 狗狗大罗莉 sample
         // reference denoise cost ~0.10 cosine (2026-12-24
         // desktop A/B), and the stored reference was already
         // cleaned once at extraction (RefAudio, 1.1.14).
-        val denoised = if (denoise) {
+        val denoised = if (denoise && !exact) {
             spectralGate(trimmed, 24000, hpHz = 80.0, floor = 0.05f)
         } else trimmed.copyOf()
         // Gate edge spikes must not pollute hubert/speaker features.
@@ -525,12 +554,14 @@ object JaEngine {
         refPhonemeCap: Int,
         label: String,
         onStatus: (String) -> Unit,
+        overrideDir: File? = null,
+        exactRef: Boolean = false,
     ): FloatArray {
         val env = environment(context, modelDir)
         val ref = referenceFeatures(
             context, env, modelDir, ref24k, extraRefs24k,
             refPhonemes, voiceKey, denoiseRef, refPhonemeCap,
-            label, onStatus)
+            label, onStatus, exactRef)
         if (targetPhonemes.isEmpty()) {
             throw IllegalStateException("${label}文案没有可读的文字")
         }
@@ -541,7 +572,7 @@ object JaEngine {
         var lastError: Exception? = null
         for (attempt in 0..1) {
             try {
-                val audio = generateOnce(env, modelDir, ref, targetPhonemes)
+                val audio = generateOnce(env, modelDir, overrideDir, ref, targetPhonemes)
                 var peak = 0f; var sumSq = 0.0; var bad = 0
                 for (v in audio) {
                     if (!v.isFinite()) bad++
@@ -574,10 +605,10 @@ object JaEngine {
     }
 
     private fun generateOnce(
-        env: OrtEnvironment, modelDir: File,
+        env: OrtEnvironment, modelDir: File, overrideDir: File?,
         ref: RefFeatures, textPhonemes: LongArray,
     ): FloatArray {
-        val semantic = t2s(env, modelDir, ref, textPhonemes)
+        val semantic = t2s(env, modelDir, overrideDir, ref, textPhonemes)
 
         // Strip EOS (>=1024) tail like Genie.
         var end = semantic.size
@@ -589,7 +620,7 @@ object JaEngine {
             throw IllegalStateException("生成失败，请重试")
         }
 
-        loadSession(env, modelDir, "vits_f16c.onnx").use { loaded ->
+        loadSession(env, resolveModel(modelDir, overrideDir, "vits_f16c.onnx")).use { loaded ->
             val inputs = mapOf(
                 "text_seq" to longTensor(
                     env, textPhonemes,
@@ -616,15 +647,15 @@ object JaEngine {
         extraRefs24k: List<FloatArray>,
         refPhonemesIn: LongArray, voiceKey: String,
         denoiseRef: Boolean, refPhonemeCap: Int, label: String,
-        onStatus: (String) -> Unit,
+        onStatus: (String) -> Unit, exactRef: Boolean = false,
     ): RefFeatures {
         val key = voiceKey + "|" + denoiseRef + "|" + refPhonemeCap +
             "|" + refPhonemesIn.contentHashCode() +
-            "|" + extraRefs24k.size
+            "|" + extraRefs24k.size + "|" + exactRef
         refCache?.let { if (it.key == key) return it }
         onStatus("正在分析参考声音（${label}克隆）…")
         val (ref32, ref16, window) =
-            prepareReference(ref24k, denoiseRef)
+            prepareReference(ref24k, denoiseRef, exactRef)
         var refPhonemes = refPhonemesIn
         if (refPhonemes.isEmpty()) {
             throw IllegalStateException(
@@ -648,7 +679,7 @@ object JaEngine {
         }
         // hubert ssl_content [1,768,T]
         val ssl: FloatArray; val sslLen: Int
-        loadSession(env, modelDir, "hubert_q8.onnx").use { loaded ->
+        loadSession(env, File(modelDir, "hubert_q8.onnx")).use { loaded ->
             val input = floatTensor(
                 env, ref16, longArrayOf(1, ref16.size.toLong()))
             loaded.session.run(mapOf("input_values" to input)).use { r ->
@@ -660,7 +691,7 @@ object JaEngine {
         // speaker_encoder sv_emb [1,20480], averaged over the
         // primary + extra reference segments when present.
         val svEmb: FloatArray
-        loadSession(env, modelDir, "speaker_f16c.onnx").use { loaded ->
+        loadSession(env, File(modelDir, "speaker_f16c.onnx")).use { loaded ->
             fun embed(ref16k: FloatArray): FloatArray {
                 val input = floatTensor(
                     env, ref16k, longArrayOf(1, ref16k.size.toLong()))
@@ -694,7 +725,7 @@ object JaEngine {
         }
         // prompt_encoder ge / ge_advanced
         val ge: FloatArray; val geAdvanced: FloatArray
-        loadSession(env, modelDir, "prompt_q8.onnx").use { loaded ->
+        loadSession(env, File(modelDir, "prompt_q8.onnx")).use { loaded ->
             val inputs = mapOf(
                 "ref_audio" to floatTensor(
                     env, ref32, longArrayOf(1, ref32.size.toLong())),
@@ -713,12 +744,12 @@ object JaEngine {
     }
 
     private fun t2s(
-        env: OrtEnvironment, modelDir: File,
+        env: OrtEnvironment, modelDir: File, overrideDir: File?,
         ref: RefFeatures, textPhonemes: LongArray,
     ): LongArray {
         // Encoder
         val x: FloatArray; val xLen: Int; val prompts: LongArray
-        loadSession(env, modelDir, "t2s_enc_q8.onnx").use { loaded ->
+        loadSession(env, resolveModel(modelDir, overrideDir, "t2s_enc_q8.onnx")).use { loaded ->
             val inputs = mapOf(
                 "ref_seq" to longTensor(
                     env, ref.refPhonemes,
@@ -749,7 +780,7 @@ object JaEngine {
         var yEmb: FloatArray
         var kv: List<FloatArray>
         var kvLen: Int
-        loadSession(env, modelDir, "t2s_first_q8.onnx")
+        loadSession(env, resolveModel(modelDir, overrideDir, "t2s_first_q8.onnx"))
             .use { loaded ->
                 val inputs = mapOf(
                     "x" to floatTensor(
@@ -767,7 +798,7 @@ object JaEngine {
             }
 
         // Stage decoder loop (sampling inside the graph).
-        loadSession(env, modelDir, "t2s_stage_q8.onnx")
+        loadSession(env, resolveModel(modelDir, overrideDir, "t2s_stage_q8.onnx"))
             .use { loaded ->
                 val inputNames = loaded.session.inputNames.toList()
                 var idx = 0

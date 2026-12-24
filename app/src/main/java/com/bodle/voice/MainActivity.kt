@@ -1039,6 +1039,19 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { pickAudioFile() }
         }, LinearLayout.LayoutParams(0, dp(48), 1f))
         voicesPage.addView(addRow)
+        voicesPage.addView(Button(this).apply {
+            text = "⬇ 导入微调音色包"
+            textSize = 15f
+            setTextColor(accentColor())
+            background = rounded(
+                Color.argb(28, Color.red(accentColor()),
+                    Color.green(accentColor()),
+                    Color.blue(accentColor())), 24, accentColor())
+            stateListAnimator = null
+            setOnClickListener { pickFtPack() }
+        }, LinearLayout.LayoutParams(-1, dp(48)).apply {
+            topMargin = dp(10)
+        })
         voicesPage.addView(voiceStatusLabel)
         val cardsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         voiceCardsContainer = cardsContainer
@@ -1113,6 +1126,20 @@ class MainActivity : ComponentActivity() {
             }, LinearLayout.LayoutParams(-2, -2).apply {
                 leftMargin = dp(8)
             })
+            if (voice.isFt || voice.ftMissing) {
+                nameRow.addView(label(
+                    if (voice.isFt) "微调" else "微调权重未导入", 11f,
+                    color = accentColor()).apply {
+                    background = rounded(
+                        Color.argb(30, Color.red(accentColor()),
+                            Color.green(accentColor()),
+                            Color.blue(accentColor())),
+                        10, accentColor())
+                    setPadding(dp(8), dp(3), dp(8), dp(3))
+                }, LinearLayout.LayoutParams(-2, -2).apply {
+                    leftMargin = dp(8)
+                })
+            }
             column.addView(nameRow)
             voiceCard.addView(column, LinearLayout.LayoutParams(0, -2, 1f))
             voiceCard.addView(label(if (index == selectedVoiceIndex) "✓" else "", 18f, bold = true, color = accentColor()))
@@ -1403,6 +1430,11 @@ class MainActivity : ComponentActivity() {
         backupCard.addView(settingRow("⬇", "从备份文件恢复",
             "合并音色并恢复收藏、置顶、语速和设置") {
             pickBackupFile()
+        })
+        backupCard.addView(divider())
+        backupCard.addView(settingRow("⬇", "导入微调音色包",
+            "导入专门微调的音色包（.zip），中文/日语都用微调权重生成") {
+            pickFtPack()
         })
         settingsPage.addView(backupCard)
 
@@ -4067,8 +4099,12 @@ class MainActivity : ComponentActivity() {
         baseSpeed: Float,
         voice: Voice,
     ): FloatArray {
+        val ftOverride = if (voice.isFt) {
+            File(File(voice.ftDir), "model")
+        } else null
         val voiceKey = voice.assetPath +
-            voice.extraRefPaths.joinToString("|", prefix = "|")
+            voice.extraRefPaths.joinToString("|", prefix = "|") +
+            "|" + voice.packId
         val audio32: FloatArray
         var hanMapped = 0
         if (job.isJapanese) {
@@ -4086,10 +4122,12 @@ class MainActivity : ComponentActivity() {
                 ref24k = refRaw,
                 extraRefs24k = extraRefs,
                 voiceKey = voiceKey,
-                denoiseRef = true,
-                refPhonemeCap = 80,
+                denoiseRef = !voice.isFt,
+                refPhonemeCap = if (voice.isFt) 160 else 80,
                 label = "日语",
-                onStatus = { setStatus(it) })
+                onStatus = { setStatus(it) },
+                overrideDir = ftOverride,
+                exactRef = voice.isFt)
         } else {
             val text = emotionText(
                 job.text, job.emotion,
@@ -4121,11 +4159,26 @@ class MainActivity : ComponentActivity() {
                 extraRefs24k = extraRefs,
                 voiceKey = voiceKey,
                 denoiseRef = false,
-                refPhonemeCap = 96,
+                refPhonemeCap = if (voice.isFt) 160 else 96,
                 label = "中文",
-                onStatus = { setStatus(it) })
+                onStatus = { setStatus(it) },
+                overrideDir = ftOverride,
+                exactRef = voice.isFt)
         }
         var samples = JaEngine.resample(audio32, 32000, 24000)
+        if (job.isJapanese && voice.isFt) {
+            // Quantized FT output ran ~23% slow on desktop; the
+            // Chinese path corrects by measured rate below, the
+            // Japanese path gets the fixed factor. Slider and
+            // emotion multipliers stack the same way.
+            val total = (1.23f * baseSpeed *
+                emotionSpeedMultiplier(job.emotion))
+                .coerceIn(0.5f, 1.75f)
+            JaEngine.log(this, "ft ja tempo total=$total")
+            if (kotlin.math.abs(total - 1f) > 0.03f) {
+                samples = Tempo.timeStretch(samples, 24000, total)
+            }
+        }
         if (!job.isJapanese) {
             // Tempo: match the reference rate first (GPT output
             // ran ~25% slow on the desktop sample), then the
@@ -4222,8 +4275,29 @@ class MainActivity : ComponentActivity() {
         // inline [情绪] tags override it per segment. Emotion speed
         // multipliers stack on the slider speed for this run only
         // (saved per-voice speed is untouched).
+        // Snapshot the voice first: FT voices route Chinese and
+        // Japanese through their fine-tuned GPT weights whatever
+        // the quality capsule says; English stays on ZipVoice.
+        val voice = allVoices().getOrNull(
+            selectedVoiceIndex.coerceIn(0, (allVoices().size - 1).coerceAtLeast(0)))
+        if (voice == null) {
+            toast("还没有音色，先去音色页录音克隆，或到解析页提取声音")
+            showPage(1)
+            return
+        }
+        // FT weights missing/corrupt: degrade to ZipVoice openly
+        // instead of silently generating with base weights.
+        val ftProblem = when {
+            voice.ftMissing -> "微调权重未包含在备份里，已改用快速模式生成，请重新导入微调音色包。"
+            voice.isFt -> FtPack.installedProblem(File(voice.ftDir))
+                ?.let { "微调权重有问题（$it），已改用快速模式生成，请重新导入微调音色包。" }
+            else -> null
+        }
+        val ftUsable = voice.isFt && ftProblem == null
         val jobs = parseEmotionJobs(
-            text, emotionPreset, highQuality = qualitySteps != 4)
+            text, emotionPreset,
+            highQuality = ftUsable ||
+                (qualitySteps != 4 && ftProblem == null))
         val speechJobs = jobs.filterIsInstance<GenJob.Speech>()
         if (speechJobs.isEmpty()) {
             toast("先输入要配音的文字")
@@ -4232,15 +4306,6 @@ class MainActivity : ComponentActivity() {
         val baseSpeed = this.speed
         val steps = qualitySteps
         val effect = effectPreset
-        // Snapshot the voice now too: switching voices while generation is
-        // queued/running must not change what this run uses.
-        val voice = allVoices().getOrNull(
-            selectedVoiceIndex.coerceIn(0, (allVoices().size - 1).coerceAtLeast(0)))
-        if (voice == null) {
-            toast("还没有音色，先去音色页录音克隆，或到解析页提取声音")
-            showPage(1)
-            return
-        }
 
         stopPreview()
         generating = true
@@ -4275,8 +4340,8 @@ class MainActivity : ComponentActivity() {
                 // downloads the ZipVoice model lazily then.
                 if (hasZipVoice) ensureModelDownloaded()
                 var gptDir: File? = null
-                var gptNotice: String? = null
-                if (hasGpt) {
+                var gptNotice: String? = ftProblem
+                if (hasGpt && ftProblem == null) {
                     try {
                         gptDir = ensureJaModel()
                     } catch (e: Throwable) {
@@ -4284,10 +4349,14 @@ class MainActivity : ComponentActivity() {
                         // Japanese has no fallback engine; Chinese
                         // 高质量 falls back to ZipVoice with a
                         // notice instead of failing the take.
-                        if (hasJapanese) throw e
+                        if (hasJapanese && !ftUsable) throw e
                         JaEngine.log(this@MainActivity,
                             "gpt model unavailable, fallback: ${e.message}")
-                        gptNotice = "高质量模型没下载好，已改用快速模式生成。"
+                        gptNotice = if (ftUsable) {
+                            "底座模型没下载好，微调音色已改用快速模式生成。"
+                        } else {
+                            "高质量模型没下载好，已改用快速模式生成。"
+                        }
                     }
                 }
                 if (gptDir != null) {
@@ -4386,18 +4455,21 @@ class MainActivity : ComponentActivity() {
                                     // fall back to ZipVoice for this
                                     // segment and say so; never fake
                                     // a GPT success.
-                                    if (job.isJapanese) throw e
+                                    if (job.isJapanese && !ftUsable) throw e
                                     JaEngine.log(this@MainActivity,
-                                        "gpt zh segment fallback: " +
+                                        "gpt segment fallback: " +
                                             "${e.javaClass.name}: ${e.message}")
-                                    gptNotice =
+                                    gptNotice = if (ftUsable) {
+                                        "微调生成失败，已改用快速模式生成。"
+                                    } else {
                                         "高质量生成失败，已改用快速模式生成。"
+                                    }
                                     segmentSamples = null
                                 }
                                 System.gc()
                             }
                             if (segmentSamples == null) {
-                                if (highQuality && !job.useGpt &&
+                                if ((highQuality || ftUsable) && !job.useGpt &&
                                     job.text.any {
                                         it in 'a'..'z' || it in 'A'..'Z'
                                     } && job.text.none {
@@ -5129,7 +5201,10 @@ class MainActivity : ComponentActivity() {
                         o.optString("douyin_url"),
                         o.optString("douyin_sec_uid"),
                         o.optString("douyin_uid"),
-                        extras))
+                        extras,
+                        o.optString("engine"),
+                        o.optString("ft_dir"),
+                        o.optString("pack_id")))
                 }
             }
         } catch (e: Exception) { /* ignore */ }
@@ -5933,6 +6008,7 @@ class MainActivity : ComponentActivity() {
         when (requestCode) {
             43 -> { writeBackup(uri); return }
             44 -> { confirmRestoreBackup(uri); return }
+            45 -> { inspectFtPack(uri); return }
             42 -> Unit
             else -> return
         }
@@ -5961,6 +6037,324 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread { statusView.text = "处理失败：${e.message}，换个 mp3/m4a/wav 文件试试" }
             }
         }.start()
+    }
+
+
+    // ------------------------------------------------- 微调音色包导入
+    @Volatile private var cancelFtImport = false
+    private var ftImportBusy = false
+
+    private fun pickFtPack() {
+        if (ftImportBusy) { toast("微调包正在导入，稍等一下"); return }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // Chat/cloud transfers often rename zip to octet-stream.
+            type = "*/*"
+        }
+        startActivityForResult(intent, 45)
+    }
+
+    /** Copy picked zip to cache, validate manifest, then confirm. */
+    private fun inspectFtPack(uri: Uri) {
+        if (ftImportBusy) return
+        ftImportBusy = true
+        cancelFtImport = false
+        val statusView = voiceStatus
+        statusView?.text = "正在读取微调音色包…"
+        Thread {
+            val cacheZip = File(cacheDir,
+                "ft-import-${System.currentTimeMillis()}.zip")
+            try {
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("打不开这个文件")
+                FtPack.copyToFile(input, cacheZip,
+                    isCancelled = { cancelFtImport }) { done ->
+                    runOnUiThread {
+                        statusView?.text =
+                            "正在读取微调音色包… ${done / 1024 / 1024}MB"
+                    }
+                }
+                val manifest = FtPack.inspect(cacheZip)
+                runOnUiThread {
+                    statusView?.text = ""
+                    confirmFtImport(cacheZip, manifest)
+                }
+            } catch (e: Throwable) {
+                cacheZip.delete()
+                ftImportBusy = false
+                runOnUiThread {
+                    statusView?.text = ""
+                    toast("导入失败：${e.message ?: "文件不对"}")
+                }
+            }
+        }.start()
+    }
+
+    private fun confirmFtImport(
+        cacheZip: File, manifest: FtPackValidate.Manifest,
+    ) {
+        val green = accentColor()
+        val sheetBg = if (darkMode) Color.parseColor("#101013")
+            else Color.WHITE
+        val sameName = allVoices().any { it.name == manifest.voiceName }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(sheetBg, 28, strokeColor())
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+        }
+        content.addView(label("导入微调音色「${manifest.voiceName}」？",
+            22f, bold = true))
+        content.addView(label(
+            "解压占用约 ${manifest.totalSize / 1024 / 1024}MB。" +
+                "首次生成需底座模型 ja-model-v3 约 462MB" +
+                "（已下载过日语/高质量模型则不用）。" +
+                if (sameName) "\n已有同名音色，覆盖会替换它。" else "",
+            14f, color = subColor()).apply {
+            setPadding(0, dp(10), 0, 0)
+        })
+        lateinit var dialog: android.app.Dialog
+        fun addButton(text: String, primary: Boolean, action: () -> Unit) {
+            content.addView(Button(this).apply {
+                this.text = text
+                textSize = 16f
+                if (primary) {
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(onAccentColor())
+                    background = rounded(green, 28)
+                } else {
+                    setTextColor(textColor())
+                    background = rounded(
+                        if (darkMode) Color.parseColor("#232327")
+                        else Color.parseColor("#EFF0F4"), 28, strokeColor())
+                }
+                stateListAnimator = null
+                setOnClickListener { dialog.dismiss(); action() }
+            }, LinearLayout.LayoutParams(-1, dp(54)).apply {
+                topMargin = dp(12)
+            })
+        }
+        if (sameName) {
+            addButton("覆盖同名音色", true) {
+                runFtImport(cacheZip, manifest, overwrite = true)
+            }
+            addButton("自动改名导入", false) {
+                runFtImport(cacheZip, manifest, overwrite = false)
+            }
+        } else {
+            addButton("导入", true) {
+                runFtImport(cacheZip, manifest, overwrite = false)
+            }
+        }
+        addButton("取消", false) {
+            cacheZip.delete()
+            ftImportBusy = false
+        }
+        dialog = android.app.Dialog(this).apply {
+            setContentView(content)
+            window?.apply {
+                setBackgroundDrawable(
+                    android.graphics.drawable.ColorDrawable(
+                        Color.TRANSPARENT))
+                setGravity(Gravity.BOTTOM)
+                setLayout(
+                    (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                    WindowManager.LayoutParams.WRAP_CONTENT)
+                attributes = attributes.apply { y = dp(18) }
+                setDimAmount(0.72f)
+            }
+            setOnCancelListener {
+                cacheZip.delete()
+                ftImportBusy = false
+            }
+        }
+        dialog.show()
+    }
+
+    private fun runFtImport(
+        cacheZip: File, manifest: FtPackValidate.Manifest,
+        overwrite: Boolean,
+    ) {
+        cancelFtImport = false
+        val statusView = voiceStatus
+        // Progress sheet with cancel.
+        val green = accentColor()
+        val sheetBg = if (darkMode) Color.parseColor("#101013")
+            else Color.WHITE
+        val progressLabel = label("正在导入微调音色…", 16f, bold = true)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(sheetBg, 28, strokeColor())
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+        }
+        content.addView(progressLabel)
+        lateinit var dialog: android.app.Dialog
+        content.addView(Button(this).apply {
+            text = "取消导入"
+            textSize = 16f
+            setTextColor(textColor())
+            background = rounded(
+                if (darkMode) Color.parseColor("#232327")
+                else Color.parseColor("#EFF0F4"), 28, strokeColor())
+            stateListAnimator = null
+            setOnClickListener {
+                cancelFtImport = true
+                text = "正在取消…"
+            }
+        }, LinearLayout.LayoutParams(-1, dp(54)).apply {
+            topMargin = dp(16)
+        })
+        dialog = android.app.Dialog(this).apply {
+            setContentView(content)
+            setCancelable(false)
+            window?.apply {
+                setBackgroundDrawable(
+                    android.graphics.drawable.ColorDrawable(
+                        Color.TRANSPARENT))
+                setGravity(Gravity.BOTTOM)
+                setLayout(
+                    (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                    WindowManager.LayoutParams.WRAP_CONTENT)
+                attributes = attributes.apply { y = dp(18) }
+                setDimAmount(0.72f)
+            }
+        }
+        dialog.show()
+        Thread {
+            val ftRoot = File(filesDir, "ft-voices").apply { mkdirs() }
+            val tmpDir = File(ftRoot,
+                "${manifest.packId}.tmp-${System.currentTimeMillis()}")
+            try {
+                val need = manifest.totalSize + 50L * 1024 * 1024
+                val free = ftRoot.usableSpace
+                if (free < need) {
+                    throw IllegalStateException(
+                        "手机空间不够，还差约 ${(need - free) / 1024 / 1024}MB")
+                }
+                FtPack.extract(cacheZip, manifest, tmpDir,
+                    isCancelled = { cancelFtImport }) { done, total ->
+                    runOnUiThread {
+                        val pct = if (total > 0) done * 100 / total else 0
+                        progressLabel.text =
+                            "正在导入微调音色… $pct%" +
+                                "（${done / 1024 / 1024}/${total / 1024 / 1024}MB）"
+                        statusView?.text = progressLabel.text
+                    }
+                }
+                // Atomic swap into place; keep the old dir until the
+                // new one is in, restore it if the rename fails.
+                val destDir = File(ftRoot, manifest.packId)
+                val bakDir = File(ftRoot,
+                    "${manifest.packId}.bak-${System.currentTimeMillis()}")
+                var movedOld = false
+                if (destDir.exists()) {
+                    movedOld = destDir.renameTo(bakDir)
+                    if (!movedOld) {
+                        throw IllegalStateException("旧微调权重占用中，稍后再导入")
+                    }
+                }
+                if (!tmpDir.renameTo(destDir)) {
+                    if (movedOld) bakDir.renameTo(destDir)
+                    throw IllegalStateException("导入失败：目录切换失败")
+                }
+                if (movedOld) bakDir.deleteRecursively()
+                JaEngine.clearRefCache()
+                registerFtVoice(manifest, destDir, overwrite)
+                runOnUiThread {
+                    dialog.dismiss()
+                    statusView?.text = ""
+                    toast("微调音色「${manifest.voiceName}」已导入并选中")
+                    recreate()
+                }
+            } catch (e: Throwable) {
+                tmpDir.deleteRecursively()
+                runOnUiThread {
+                    dialog.dismiss()
+                    statusView?.text = ""
+                    toast("导入失败：${e.message ?: "文件不对"}")
+                }
+            } finally {
+                cacheZip.delete()
+                ftImportBusy = false
+            }
+        }.start()
+    }
+
+    private fun registerFtVoice(
+        manifest: FtPackValidate.Manifest, destDir: File,
+        overwrite: Boolean,
+    ) {
+        val arr = try {
+            org.json.JSONArray(prefs().getString("custom_voices", "[]"))
+        } catch (e: Exception) { org.json.JSONArray() }
+        var name = manifest.voiceName
+        val kept = org.json.JSONArray()
+        val existingNames = HashSet<String>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val samePack = o.optString("pack_id") == manifest.packId &&
+                manifest.packId.isNotEmpty()
+            val sameName = o.optString("name") == name
+            if (samePack || (overwrite && sameName)) {
+                // Replaced voice: clean its old FT dir when it is a
+                // different pack's directory.
+                val oldFt = o.optString("ft_dir")
+                if (oldFt.isNotEmpty() &&
+                    File(oldFt).canonicalFile != destDir.canonicalFile &&
+                    File(oldFt).parentFile?.name == "ft-voices") {
+                    File(oldFt).deleteRecursively()
+                }
+                continue
+            }
+            existingNames.add(o.optString("name"))
+            kept.put(o)
+        }
+        if (!overwrite) {
+            var candidate = name
+            var suffix = 2
+            while (candidate in existingNames) {
+                candidate = if (suffix == 2) "$name（微调）"
+                    else "$name（微调$suffix）"
+                suffix++
+            }
+            name = candidate
+        }
+        val refPath = File(destDir, "reference.wav").absolutePath
+        kept.put(org.json.JSONObject().apply {
+            put("name", name)
+            put("path", refPath)
+            put("text", manifest.referenceText)
+            put("engine", FtPack.ENGINE_FT)
+            put("ft_dir", destDir.absolutePath)
+            put("pack_id", manifest.packId)
+            put("base_pack", manifest.basePack)
+        })
+        val pinned = pinnedNames().toMutableSet().apply { add(name) }
+        prefs().edit()
+            .putString("custom_voices", kept.toString())
+            .putStringSet("pinned_voices", pinned)
+            .putFloat("voice_speed_$name",
+                manifest.speed.toFloat().coerceIn(0.5f, 1.5f))
+            .putBoolean("script_reset_to_voice", true)
+            .apply()
+        val newIndex = allVoices().indexOfFirst {
+            it.assetPath == refPath
+        }
+        if (newIndex >= 0) {
+            selectedVoiceIndex = newIndex
+            prefs().edit().putInt("selected_voice", newIndex).apply()
+        }
+        lastFile?.let { f ->
+            if (f.parentFile == cacheDir) {
+                try { f.delete() } catch (e: Exception) {}
+            }
+        }
+        lastFile = null
+        restoredLastFile = null
+        generatedScript = null
+        currentPage = 0
+        fabPlayReady = false
+        referenceCache.remove(refPath)
+        cleanReferenceCache.remove(refPath)
     }
 
     // ------------------------------------------------- 数据备份与迁移
@@ -6034,6 +6428,17 @@ class MainActivity : ComponentActivity() {
                             if (o.optString("douyin_uid").isNotEmpty()) {
                                 put("douyin_uid",
                                     o.optString("douyin_uid"))
+                            }
+                            // FT voices: markers only, weights stay
+                            // out of the backup (~217MB per voice).
+                            if (o.optString("engine").isNotEmpty()) {
+                                put("engine", o.optString("engine"))
+                            }
+                            if (o.optString("pack_id").isNotEmpty()) {
+                                put("pack_id", o.optString("pack_id"))
+                            }
+                            if (o.optString("base_pack").isNotEmpty()) {
+                                put("base_pack", o.optString("base_pack"))
                             }
                             if (avatarEntry.isNotEmpty()) put("avatar", avatarEntry)
                             if (extraEntries.isNotEmpty()) {
@@ -6235,6 +6640,23 @@ class MainActivity : ComponentActivity() {
                             "custom-${System.currentTimeMillis()}-$i-${suffix++}.wav")
                     }
                     dest.writeBytes(bytes)
+                    // FT marker: reconnect when this phone already
+                    // has the pack installed, else restore as a
+                    // plain voice flagged ft-missing.
+                    val packId = o.optString("pack_id")
+                    val ftDirFile = if (packId.isNotEmpty()) {
+                        File(File(filesDir, "ft-voices"), packId)
+                    } else null
+                    val ftReconnect = ftDirFile != null &&
+                        FtPack.installedProblem(ftDirFile) == null
+                    val restoreEngine = when {
+                        ftReconnect -> FtPack.ENGINE_FT
+                        o.optString("engine") == FtPack.ENGINE_FT ||
+                            o.optString("engine") ==
+                                FtPack.ENGINE_FT_MISSING ->
+                            FtPack.ENGINE_FT_MISSING
+                        else -> ""
+                    }
                     val extraPaths = ArrayList<String>()
                     val extraArr = o.optJSONArray("extra_files")
                     if (extraArr != null) {
@@ -6254,7 +6676,21 @@ class MainActivity : ComponentActivity() {
                             .apply { writeBytes(avatarBytes) }
                     } else null
                     existing.put(JSONObject().apply {
-                        put("name", name); put("path", dest.absolutePath); put("text", text)
+                        put("name", name)
+                        put("path", if (ftReconnect) {
+                            File(ftDirFile, "reference.wav").absolutePath
+                        } else dest.absolutePath)
+                        put("text", text)
+                        if (restoreEngine.isNotEmpty()) {
+                            put("engine", restoreEngine)
+                        }
+                        if (packId.isNotEmpty()) put("pack_id", packId)
+                        if (o.optString("base_pack").isNotEmpty()) {
+                            put("base_pack", o.optString("base_pack"))
+                        }
+                        if (ftReconnect) {
+                            put("ft_dir", ftDirFile!!.absolutePath)
+                        }
                         if (o.optString("emotion").isNotEmpty()) {
                             put("emotion", o.optString("emotion"))
                         }
@@ -6345,7 +6781,13 @@ class MainActivity : ComponentActivity() {
         content.addView(label("删除音色「${voice.name}」？", 22f, bold = true).apply {
             setPadding(0, dp(18), 0, 0)
         })
-        content.addView(label("删除后这个音色就没了，提取的声音文件也会一起删掉。",
+        content.addView(label(
+            if (voice.isFt) {
+                val mb = FtPack.dirSize(File(voice.ftDir)) / 1024 / 1024
+                "删除后这个音色就没了，微调权重也会一起删掉，释放约 ${mb}MB。"
+            } else {
+                "删除后这个音色就没了，提取的声音文件也会一起删掉。"
+            },
             14f, color = subColor()).apply { setPadding(0, dp(8), 0, 0) })
         lateinit var dialog: android.app.Dialog
         content.addView(Button(this).apply {
@@ -6368,6 +6810,15 @@ class MainActivity : ComponentActivity() {
                     val wasSelected = deletedIndex == selectedVoiceIndex
                     prefs().edit().putString("custom_voices", kept.toString()).apply()
                     File(voice.assetPath).delete()
+                    if (voice.ftDir.isNotEmpty() &&
+                        File(voice.ftDir).parentFile?.name == "ft-voices" &&
+                        allVoices().none {
+                            it.ftDir == voice.ftDir &&
+                                it.assetPath != voice.assetPath
+                        }) {
+                        File(voice.ftDir).deleteRecursively()
+                        JaEngine.clearRefCache()
+                    }
                     voice.extraRefPaths.forEach {
                         File(it).delete()
                         referenceCache.remove(it)
@@ -6705,7 +7156,17 @@ class MainActivity : ComponentActivity() {
             // Extra reference segments (1.1.15 multi-segment
             // embedding average); empty for older voices.
             val extraRefPaths: List<String> = emptyList(),
-        )
+            // Fine-tuned pack voice (1.1.16): engine "gpt-ft"
+            // with weights in ftDir, or "gpt-ft-missing" after a
+            // backup restore without the weights.
+            val engine: String = "",
+            val ftDir: String = "",
+            val packId: String = "",
+        ) {
+            val isFt: Boolean get() = engine == FtPack.ENGINE_FT
+            val ftMissing: Boolean
+                get() = engine == FtPack.ENGINE_FT_MISSING
+        }
 
     }
 }
