@@ -577,13 +577,10 @@ class MainActivity : ComponentActivity() {
         val container = voiceCardsContainer ?: return
         // Empty state: the container holds the guidance label, not cards.
         if (voiceCards.isEmpty()) return
-        val pinned = pinnedNames()
         val voices = allVoices()
-        val ordered = voiceCards.withIndex()
-            .sortedWith(compareByDescending<IndexedValue<android.view.View>> {
-                voices.getOrNull(it.index)?.name in pinned
-            }.thenByDescending { it.index })
-            .map { it.value }
+        val ordered = VoiceOrder.orderedIndices(
+            voices.map { it.name }, pinnedNames())
+            .mapNotNull { voiceCards.getOrNull(it) }
         container.removeAllViews()
         ordered.forEach { container.addView(it) }
     }
@@ -613,26 +610,20 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 配音页音色区两行：「全部音色」在上、「收藏」在下。每行里当前
-     * 正在用的音色排第一位（收藏行仅当它在收藏里时），其余按原序；
-     * 点选切换音色并重排两行，高亮同步。
+     * 配音页音色区两行：「全部音色」在上、「收藏」在下。每行置顶在前、组内新音色在前，选中不改变顺序；
+     * 点选切换音色，高亮同步，顺序不变。
      */
     private fun refreshHomeVoiceRows() {
         val box = homeVoiceBox ?: return
         box.removeAllViews()
         val voices = allVoices()
-        // Current voice first, then pinned, newest first within
-        // each group (reverse creation order, as on the voice page).
-        fun ordered(indices: List<Int>): List<Int> {
-            val pinned = pinnedNames()
-            val rest = indices.filter { it != selectedVoiceIndex }
-                .sortedWith(compareByDescending<Int> {
-                    voices[it].name in pinned
-                }.thenByDescending { it })
-            return if (selectedVoiceIndex in indices) {
-                listOf(selectedVoiceIndex) + rest
-            } else rest
-        }
+        // Stable order (pinned, then newest first), same as the
+        // voice page. Selection does not reorder: putting the
+        // selected voice first made it and every newer voice
+        // after it jump to the top together (1.1.18 bug report).
+        fun ordered(indices: List<Int>): List<Int> =
+            VoiceOrder.orderedSubset(
+                voices.map { it.name }, pinnedNames(), indices)
         fun addRow(title: String, indices: List<Int>, emptyHint: String?) {
             box.addView(label(title, 16f, bold = true))
             if (indices.isEmpty()) {
@@ -3949,7 +3940,7 @@ class MainActivity : ComponentActivity() {
         val jobs = mutableListOf<GenJob>()
         var currentMask = 1 shl defaultEmotion
         var pendingMask = 0 // tags seen since last text (stacking)
-        fun addSegment(segment: String, emotion: Int) {
+        fun addTextSegment(segment: String, emotion: Int) {
             // Mixed Chinese/Japanese: split into language runs and
             // route each to its engine, concatenated in order with
             // the usual chunk gap. Emotion mask carries across
@@ -4014,6 +4005,36 @@ class MainActivity : ComponentActivity() {
                     isJapanese = chunk.isJapanese,
                     useGpt = chunk.useGpt))
             }
+        }
+        fun addSegment(segment: String, emotion: Int) {
+            // mua / 么么哒 / 啵: no engine can read these (no
+            // lexicon entry, English run drops mua), so they
+            // become synthesised kiss segments in place.
+            val kissRe = Regex(
+                "(?i)mua+~*|么么哒|么么|啵+~*")
+            if (kissRe.containsMatchIn(segment)) {
+                var pos = 0
+                for (m in kissRe.findAll(segment)) {
+                    val before = segment.substring(pos, m.range.first)
+                    if (before.isNotBlank()) addTextSegment(before, emotion)
+                    val count = when {
+                        m.value.contains("么么哒") -> 2
+                        m.value.startsWith("啵") ->
+                            m.value.count { it == '啵' }.coerceIn(1, 4)
+                        else -> 1
+                    }
+                    repeat(count) {
+                        jobs.add(GenJob.Speech(
+                            "mua", 1, isFirst = false, isLast = false,
+                            hasLaughter = false))
+                    }
+                    pos = m.range.last + 1
+                }
+                val tail = segment.substring(pos)
+                if (tail.isNotBlank()) addTextSegment(tail, emotion)
+                return
+            }
+            addTextSegment(segment, emotion)
         }
         fun flushStandalone(mask: Int) {
             // Trailing special tags with no following text speak
@@ -4305,8 +4326,15 @@ class MainActivity : ComponentActivity() {
             else -> null
         }
         val ftUsable = voice.isFt && ftProblem == null
+        // 语气跟样本一样 (1.1.19): untagged text uses the
+        // clone-time analysed (or manually set) emotion of the
+        // voice as the default; inline [情绪] tags override it
+        // per segment, [平静] resets. Standalone-sound presets
+        // (笑声/叹息/哼) never become a default tone.
+        val defaultEmotion = emotionNames.indexOf(voice.emotion)
+            .takeIf { it > 0 && it !in listOf(3, 12, 15) } ?: 0
         val jobs = parseEmotionJobs(
-            text, emotionPreset,
+            text, defaultEmotion,
             // Chinese GPT only for fine-tuned voices (see
             // parseEmotionJobs); ordinary Chinese is ZipVoice
             // in both quality modes since 1.1.17.
@@ -4446,7 +4474,11 @@ class MainActivity : ComponentActivity() {
                                 .let { if (it.isEmpty()) "" else "（$it）" }
                             setStatus("正在生成第 $speechIndex/${speechJobs.size} 段$emoTag…\n「${job.text.take(40)}」")
                             var segmentSamples: FloatArray? = null
-                            if (job.useGpt && gptDir != null) {
+                            if (job.text == "mua") {
+                                segmentSamples = KissSound.synth(24000, 1)
+                            }
+                            if (segmentSamples == null &&
+                                job.useGpt && gptDir != null) {
                                 // Mixed script: ZipVoice would sit
                                 // in memory through the GPT model
                                 // load (the 1.1.9 OOM). Release it;
@@ -4515,6 +4547,41 @@ class MainActivity : ComponentActivity() {
                                         hasLaughter = job.hasLaughter,
                                     ), gen)
                                 segmentSamples = audio.samples
+                                // 语速跟样本一样 (1.1.19): ZipVoice
+                                // copies prompt prosody only loosely,
+                                // so measure the segment rate (silence
+                                // trimmed both sides) and WSOLA-correct
+                                // toward the reference rate. Slider and
+                                // emotion multipliers scale the target,
+                                // so slider=1.0 matches the sample and
+                                // an offset slider still offsets.
+                                // Conservative damping/clamp (see
+                                // Tempo.zipRateFactor): 1.1.15 rushed
+                                // when correction was full-strength.
+                                val segHan = job.text.count {
+                                    it in '\u4e00'..'\u9fff' }
+                                if (refRate > 0 && segHan >= 8) {
+                                    val segSeconds = Tempo.trimmedSeconds(
+                                        segmentSamples!!, 24000)
+                                    if (segSeconds > 0) {
+                                        val target = refRate * baseSpeed *
+                                            emotionSpeedMultiplier(job.emotion)
+                                        val factor = Tempo.zipRateFactor(
+                                            target, segHan / segSeconds,
+                                            segHan)
+                                        JaEngine.log(this@MainActivity,
+                                            "zip tempo refRate=$refRate " +
+                                                "target=$target " +
+                                                "actual=${segHan / segSeconds} " +
+                                                "factor=$factor")
+                                        if (kotlin.math.abs(factor - 1f) > 0.03f) {
+                                            segmentSamples =
+                                                Tempo.timeStretch(
+                                                    segmentSamples!!, 24000,
+                                                    factor)
+                                        }
+                                    }
+                                }
                             }
                             if (all.isNotEmpty() && !afterPause) {
                                 repeat(sampleRate / 4) { all.add(0f) }
@@ -4534,7 +4601,12 @@ class MainActivity : ComponentActivity() {
                                 trimSegmentArtifacts(
                                     seg, sampleRate,
                                     skipHead = job.text.trim() in
-                                        listOf("哈哈", "唉…", "唉", "哼")),
+                                        listOf("哈哈", "唉…", "唉", "哼",
+                                            "mua") ||
+                                        job.text.trimStart().firstOrNull()
+                                            in listOf('嗯', '啊', '哦',
+                                                '哎', '呜', '唉', '嘿',
+                                                '哈')),
                                 job.emotion)
                             fadeSegmentEdges(segment, sampleRate)
                             for (s in segment) all.add(s)
@@ -4879,10 +4951,25 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        // 语气词/mua: keep ASR interjections as-is (nothing
+        // strips them), normalise kiss spellings to mua, and
+        // detect an isolated lip pop ASR cannot tokenise.
+        fun finish(text: String): String {
+            var t = Interjections.normalizeAsr(text)
+            try {
+                val samples = readReferenceWav(wav.absolutePath)
+                val dur = samples.size / 24000.0
+                val hits = Interjections.detectKiss(samples, 24000)
+                if (hits.isNotEmpty()) {
+                    t = Interjections.insertKisses(t, hits, dur)
+                }
+            } catch (e: Exception) { /* transcript stands */ }
+            return t
+        }
         return try {
             if (hasKana(hint)) {
                 val m = multi()
-                if (m.isNotBlank()) return m to null
+                if (m.isNotBlank()) return finish(m) to null
             }
             runOnUiThread { statusView.text = "正在识别视频里说的话…" }
             val heard = Asr.transcribeWav(
@@ -4897,19 +4984,20 @@ class MainActivity : ComponentActivity() {
             val suspicious = heard.isBlank() || garbled(heard) ||
                 heard.length < durationSec * 1.0 ||
                 Asr.hasSenseModel(this)
-            if (!suspicious) return heard to null
+            if (!suspicious) return finish(heard) to null
             try {
                 val m = multi()
                 when {
                     m.isNotBlank() && (hasKana(m) || garbled(heard) ||
-                        m.length > heard.length) -> m to null
-                    heard.isNotBlank() && !garbled(heard) -> heard to null
-                    m.isNotBlank() -> m to null
-                    else -> heard to null
+                        m.length > heard.length) -> finish(m) to null
+                    heard.isNotBlank() && !garbled(heard) ->
+                        finish(heard) to null
+                    m.isNotBlank() -> finish(m) to null
+                    else -> finish(heard) to null
                 }
             } catch (e: Exception) {
                 if (heard.isNotBlank() && !garbled(heard)) {
-                    heard to null
+                    finish(heard) to null
                 } else {
                     "" to ("多语言识别失败：${e.message}。" +
                         "可点「日语/多语言重新识别」重试或手动填参考文字")

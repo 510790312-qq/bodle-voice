@@ -166,6 +166,28 @@ object Tempo {
     }
 
     /**
+     * ZipVoice-path correction (1.1.19 语速跟样本一样）.
+     * ZipVoice already copies prompt prosody loosely, so this
+     * only bends the residual error: half damping and a tight
+     * clamp, skipped under 8 chars where silence dominates the
+     * measured rate. Desktop A/B (fast/normal/slow references)
+     * kept post-correction rate error under 10% without the
+     * rushed WSOLA of the full-strength 1.1.15 correction.
+     */
+    fun zipRateFactor(
+        targetCharsPerSec: Double, actualCharsPerSec: Double,
+        chars: Int,
+    ): Float {
+        if (chars < 8) return 1f
+        if (targetCharsPerSec <= 0 || actualCharsPerSec <= 0 ||
+            !targetCharsPerSec.isFinite() ||
+            !actualCharsPerSec.isFinite()) return 1f
+        val raw = (targetCharsPerSec / actualCharsPerSec)
+            .toFloat().coerceIn(0.90f, 1.15f)
+        return 1f + (raw - 1f) * 0.5f
+    }
+
+    /**
      * Duration with leading/trailing silence trimmed (20ms
      * frames, threshold relative to the clip peak so a quiet
      * reference and a loud generation trim alike). Internal
