@@ -4451,6 +4451,7 @@ class MainActivity : ComponentActivity() {
                     refHanChars / refSeconds
                 } else 0.0
                 var englishNotice = false
+                var prevWasKiss = false
                 val all = ArrayList<Float>()
                 var sampleRate = 24000
                 var speechIndex = 0
@@ -4475,7 +4476,32 @@ class MainActivity : ComponentActivity() {
                             setStatus("正在生成第 $speechIndex/${speechJobs.size} 段$emoTag…\n「${job.text.take(40)}」")
                             var segmentSamples: FloatArray? = null
                             if (job.text == "mua") {
-                                segmentSamples = KissSound.synth(24000, 1)
+                                // Prefer the voice's own recorded
+                                // mua (stored at extraction, or
+                                // found in the reference of a
+                                // voice extracted before 1.1.20);
+                                // synth only when there is none.
+                                val realKiss = try {
+                                    if (voice.kissPath.isNotEmpty()) {
+                                        readReferenceWav(voice.kissPath)
+                                    } else {
+                                        Interjections.extractKiss(
+                                            refRaw, 24000)
+                                    }
+                                } catch (e: Exception) { null }
+                                segmentSamples = if (realKiss != null &&
+                                    realKiss.isNotEmpty()) {
+                                    var ctxPeak = 0f
+                                    val from = maxOf(0, all.size - 48000)
+                                    for (i in from until all.size) {
+                                        val a = kotlin.math.abs(all[i])
+                                        if (a > ctxPeak) ctxPeak = a
+                                    }
+                                    KissSound.matchContext(
+                                        realKiss, ctxPeak)
+                                } else {
+                                    KissSound.synth(24000, 1)
+                                }
                             }
                             if (segmentSamples == null &&
                                 job.useGpt && gptDir != null) {
@@ -4584,8 +4610,15 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                             if (all.isNotEmpty() && !afterPause) {
-                                repeat(sampleRate / 4) { all.add(0f) }
+                                // 么么哒 repeats sit closer than
+                                // sentence chunks (0.16s vs 0.25s).
+                                val gap = if (prevWasKiss &&
+                                    job.text == "mua") {
+                                    (sampleRate * 0.16f).toInt()
+                                } else sampleRate / 4
+                                repeat(gap) { all.add(0f) }
                             }
+                            prevWasKiss = job.text == "mua"
                             afterPause = false
                             // DSP per segment so mixed emotions each get
                             // their own pitch/gain/whisper treatment;
@@ -5307,7 +5340,10 @@ class MainActivity : ComponentActivity() {
                         extras,
                         o.optString("engine"),
                         o.optString("ft_dir"),
-                        o.optString("pack_id")))
+                        o.optString("pack_id"),
+                        o.optString("kiss_path").takeIf {
+                            it.isNotEmpty() && File(it).exists()
+                        } ?: ""))
                 }
             }
         } catch (e: Exception) { /* ignore */ }
@@ -5498,7 +5534,10 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread { statusView.text = "正在提取声音…" }
                 val dir = File(filesDir, "voices").apply { mkdirs() }
                 val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
-                val extraWavs = Douyin.extractReferenceWav(cache, wav)
+                val extracted = Douyin.extractReferenceWav(cache, wav)
+                val kissWav = extracted.firstOrNull {
+                    it.name.endsWith("-kiss.wav") }
+                val extraWavs = extracted.filter { it != kissWav }
                 // Save the Douyin author's avatar for the voice card.
                 val avatarFile = video.avatarUrl?.let { url ->
                     try {
@@ -5516,7 +5555,7 @@ class MainActivity : ComponentActivity() {
                         "声音已提取，但识别失败：$asrError。参考文字请手动填写视频里说的话。"
                     } else "声音已提取，确认名字和参考文字后添加。"
                     showExtractSheet(video, wav, heard, statusView, avatarFile,
-                        extraWavs)
+                        extraWavs, kissWav)
                 }
             } catch (e: Exception) {
                 runOnUiThread { statusView.text = "提取失败：${e.message}" }
@@ -5527,8 +5566,9 @@ class MainActivity : ComponentActivity() {
     private fun showExtractSheet(
         video: DouyinVideo, wav: File, heardText: String, statusView: TextView,
         avatarFile: File? = null, extraWavs: List<File> = emptyList(),
+        kissWav: File? = null,
     ) = showVoiceSheet(video.author, wav, heardText, statusView, avatarFile,
-        extraWavs = extraWavs,
+        extraWavs = extraWavs, kissWav = kissWav,
         // Long-press jumps to the author's Douyin homepage first;
         // video page / original share link only as fallback.
         douyinUrl = video.authorUrl.ifEmpty { video.pageUrl }
@@ -5723,6 +5763,7 @@ class MainActivity : ComponentActivity() {
         avatarFile: File? = null, douyinUrl: String = "",
         douyinSecUid: String = "", douyinUid: String = "",
         extraWavs: List<File> = emptyList(),
+        kissWav: File? = null,
     ) {
         var chosenEmotion = analyzeEmotion(wav, heardText)
         val green = accentColor()
@@ -5864,6 +5905,9 @@ class MainActivity : ComponentActivity() {
                             for (f in extraWavs) put(f.absolutePath)
                         })
                     }
+                    if (kissWav != null) {
+                        put("kiss_path", kissWav.absolutePath)
+                    }
                 })
                 // New voice becomes the selected one right away. Index
                 // in the filtered allVoices() list (stale entries whose
@@ -5910,6 +5954,7 @@ class MainActivity : ComponentActivity() {
             setOnClickListener {
                 dialog.dismiss(); wav.delete(); avatarFile?.delete()
                 extraWavs.forEach { it.delete() }
+                kissWav?.delete()
             }
         }, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(12) })
         dialog = android.app.Dialog(this).apply {
@@ -6060,11 +6105,19 @@ class MainActivity : ComponentActivity() {
         // Same adaptive cleanup as extracted references:
         // clean recordings keep the 1.1.13 route, noisy ones
         // get best window + light denoise.
+        val rawSamples = samples.toFloatArray()
         val segments = RefAudio.cleanSegments(
-            samples.toFloatArray(), maxSegments = 4)
+            rawSamples, maxSegments = 4)
         val dir = File(filesDir, "voices").apply { mkdirs() }
         val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
         writePcmWav(wav, segments.first())
+        // Own recorded mua for verbatim reuse (see Douyin).
+        val kissWav = try {
+            Interjections.extractKiss(rawSamples, sampleRate)?.let {
+                File(dir, wav.nameWithoutExtension + "-kiss.wav")
+                    .also { f -> writePcmWav(f, it) }
+            }
+        } catch (e: Exception) { null }
         val extraWavs = segments.drop(1).mapIndexed { index, segment ->
             File(dir, wav.nameWithoutExtension + "-x${index + 1}.wav")
                 .also { writePcmWav(it, segment) }
@@ -6079,7 +6132,7 @@ class MainActivity : ComponentActivity() {
                 "识别失败：$asrError。参考文字请手动填写你说的话。"
             } else "确认名字和参考文字后添加音色。"
             showVoiceSheet("我的录音", wav, heard, statusView,
-                extraWavs = extraWavs)
+                extraWavs = extraWavs, kissWav = kissWav)
         }
     }
 
@@ -6125,7 +6178,10 @@ class MainActivity : ComponentActivity() {
                 } ?: throw IllegalStateException("打不开这个文件")
                 val dir = File(filesDir, "voices").apply { mkdirs() }
                 val wav = File(dir, "custom-${System.currentTimeMillis()}.wav")
-                val extraWavs = Douyin.extractReferenceWav(src, wav)
+                val extracted = Douyin.extractReferenceWav(src, wav)
+                val kissWav = extracted.firstOrNull {
+                    it.name.endsWith("-kiss.wav") }
+                val extraWavs = extracted.filter { it != kissWav }
                 src.delete()
                 runOnUiThread { statusView.text = "正在识别音频里说的话…" }
                 val (heard, asrError) = transcribeForClone(wav, statusView)
@@ -6134,7 +6190,7 @@ class MainActivity : ComponentActivity() {
                         "识别失败：$asrError。参考文字请手动填写音频里说的话。"
                     } else "确认名字和参考文字后添加音色。"
                     showVoiceSheet("上传音色", wav, heard, statusView,
-                        extraWavs = extraWavs)
+                        extraWavs = extraWavs, kissWav = kissWav)
                 }
             } catch (e: Exception) {
                 runOnUiThread { statusView.text = "处理失败：${e.message}，换个 mp3/m4a/wav 文件试试" }
@@ -6500,6 +6556,11 @@ class MainActivity : ComponentActivity() {
                         val avatarFile = File(o.optString("avatar"))
                         val avatarEntry = if (o.optString("avatar").isNotEmpty() &&
                             avatarFile.exists()) "voices/avatar-${voiceFiles.size}.jpg" else ""
+                        val kissFile = File(o.optString("kiss_path"))
+                        val kissEntry = if (o.optString("kiss_path")
+                                .isNotEmpty() && kissFile.exists()) {
+                            entry.removeSuffix(".wav") + "-kiss.wav"
+                        } else ""
                         val extraEntries = ArrayList<String>()
                         val extraFiles = ArrayList<File>()
                         val extraArr = o.optJSONArray("extra_refs")
@@ -6548,11 +6609,17 @@ class MainActivity : ComponentActivity() {
                                 put("extra_files",
                                     org.json.JSONArray(extraEntries))
                             }
+                            if (kissEntry.isNotEmpty()) {
+                                put("kiss_file", kissEntry)
+                            }
                         })
                         voiceFiles.add(entry to f)
                         if (avatarEntry.isNotEmpty()) voiceFiles.add(avatarEntry to avatarFile)
                         for (k in extraEntries.indices) {
                             voiceFiles.add(extraEntries[k] to extraFiles[k])
+                        }
+                        if (kissEntry.isNotEmpty()) {
+                            voiceFiles.add(kissEntry to kissFile)
                         }
                     }
                 } catch (e: Exception) { /* no custom voices */ }
@@ -6699,6 +6766,8 @@ class MainActivity : ComponentActivity() {
                         ?.let { wantedNames.add(it) }
                     vo.optString("avatar").takeIf { it.isNotEmpty() }
                         ?.let { wantedNames.add(it) }
+                    vo.optString("kiss_file").takeIf { it.isNotEmpty() }
+                        ?.let { wantedNames.add(it) }
                     val extraArr = vo.optJSONArray("extra_files")
                     if (extraArr != null) {
                         for (k in 0 until extraArr.length()) {
@@ -6773,6 +6842,12 @@ class MainActivity : ComponentActivity() {
                             extraPaths.add(extraDest.absolutePath)
                         }
                     }
+                    val kissBytes = wanted[o.optString("kiss_file")]
+                    val kissDest = if (kissBytes != null) {
+                        File(dir, dest.nameWithoutExtension +
+                            "-kiss.wav")
+                            .apply { writeBytes(kissBytes) }
+                    } else null
                     val avatarBytes = wanted[o.optString("avatar")]
                     val avatarDest = if (avatarBytes != null) {
                         File(dir, "avatar-${System.currentTimeMillis()}-$i.jpg")
@@ -6812,6 +6887,9 @@ class MainActivity : ComponentActivity() {
                         if (extraPaths.isNotEmpty()) {
                             put("extra_refs",
                                 org.json.JSONArray(extraPaths))
+                        }
+                        if (kissDest != null) {
+                            put("kiss_path", kissDest.absolutePath)
                         }
                     })
                     existingKeys.add(name + "\u0000" + text)
@@ -6925,6 +7003,13 @@ class MainActivity : ComponentActivity() {
                     voice.extraRefPaths.forEach {
                         File(it).delete()
                         referenceCache.remove(it)
+                    }
+                    if (voice.kissPath.isNotEmpty() &&
+                        allVoices().none {
+                            it.kissPath == voice.kissPath &&
+                                it.assetPath != voice.assetPath
+                        }) {
+                        File(voice.kissPath).delete()
                     }
                     referenceCache.remove(voice.assetPath)
                     cleanReferenceCache.remove(voice.assetPath)
@@ -7265,6 +7350,10 @@ class MainActivity : ComponentActivity() {
             val engine: String = "",
             val ftDir: String = "",
             val packId: String = "",
+            // The voice's own recorded mua segment (1.1.20),
+            // replayed verbatim for mua in the script; empty
+            // when the reference had no kiss (synth fallback).
+            val kissPath: String = "",
         ) {
             val isFt: Boolean get() = engine == FtPack.ENGINE_FT
             val ftMissing: Boolean

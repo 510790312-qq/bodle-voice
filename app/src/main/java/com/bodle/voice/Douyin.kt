@@ -374,6 +374,20 @@ object Douyin {
             writeWav(extra, segment)
             extras.add(extra)
         }
+        // The speaker's own mua, detected on the full decoded
+        // audio (the reference window may cut it off): stored
+        // beside the voice and replayed verbatim when the
+        // script says mua, since a synthesised kiss still
+        // sounded off. Callers split it out by the -kiss name.
+        try {
+            val kiss = Interjections.extractKiss(at24k, 24000)
+            if (kiss != null) {
+                val kissFile = File(dest.parentFile,
+                    dest.nameWithoutExtension + "-kiss.wav")
+                writeWav(kissFile, kiss)
+                extras.add(kissFile)
+            }
+        } catch (e: Exception) { /* synth fallback stands */ }
         return extras
     }
 
