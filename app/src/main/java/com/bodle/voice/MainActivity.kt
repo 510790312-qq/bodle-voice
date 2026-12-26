@@ -568,6 +568,24 @@ class MainActivity : ComponentActivity() {
         prefs().getStringSet("pinned_voices", emptySet()) ?: emptySet()
 
     /**
+     * Pinned voice paths. Pins used to be keyed by name, so
+     * re-extracting a voice under the same name made the old
+     * and new copies share one pin: pinning/unpinning either
+     * moved both. Entries containing "/" are paths (new);
+     * a bare name is a legacy/backup entry and expands to
+     * every voice with that name, preserving old state until
+     * the next toggle rewrites the set as paths.
+     */
+    private fun pinnedPaths(voices: List<Voice>): Set<String> {
+        val raw = pinnedNames()
+        val out = mutableSetOf<String>()
+        for (v in voices) {
+            if (v.assetPath in raw || v.name in raw) out.add(v.assetPath)
+        }
+        return out
+    }
+
+    /**
      * Pinned voice cards first, newest first within each group
      * (voices are appended in creation order, so reverse index =
      * creation descending; old voices reverse their existing
@@ -579,20 +597,24 @@ class MainActivity : ComponentActivity() {
         if (voiceCards.isEmpty()) return
         val voices = allVoices()
         val ordered = VoiceOrder.orderedIndices(
-            voices.map { it.name }, pinnedNames())
+            voices.map { it.assetPath }, pinnedPaths(voices))
             .mapNotNull { voiceCards.getOrNull(it) }
         container.removeAllViews()
         ordered.forEach { container.addView(it) }
     }
 
-    private fun togglePinned(voiceName: String, pinBadge: PinIconView) {
-        val pinned = pinnedNames().toMutableSet()
-        val added = if (voiceName in pinned) { pinned.remove(voiceName); false }
-            else { pinned.add(voiceName); true }
+    private fun togglePinned(voice: Voice, pinBadge: PinIconView) {
+        // Rewrite as paths so a same-name sibling keeps its
+        // own pin state instead of sharing this toggle.
+        val pinned = pinnedPaths(allVoices()).toMutableSet()
+        val added = if (voice.assetPath in pinned) {
+            pinned.remove(voice.assetPath); false
+        } else { pinned.add(voice.assetPath); true }
         prefs().edit().putStringSet("pinned_voices", pinned).apply()
         pinBadge.pinned = added
         reorderVoiceCards()
-        toast(if (added) "已置顶音色：$voiceName" else "已取消置顶：$voiceName")
+        toast(if (added) "已置顶音色：${voice.name}"
+            else "已取消置顶：${voice.name}")
     }
 
     private fun filterVoiceCards(query: String) {
@@ -623,7 +645,7 @@ class MainActivity : ComponentActivity() {
         // after it jump to the top together (1.1.18 bug report).
         fun ordered(indices: List<Int>): List<Int> =
             VoiceOrder.orderedSubset(
-                voices.map { it.name }, pinnedNames(), indices)
+                voices.map { it.assetPath }, pinnedPaths(voices), indices)
         fun addRow(title: String, indices: List<Int>, emptyHint: String?) {
             box.addView(label(title, 16f, bold = true))
             if (indices.isEmpty()) {
@@ -1152,14 +1174,14 @@ class MainActivity : ComponentActivity() {
                 setOnLongClickListener { openVoiceDouyin(voice); true }
                 setOnClickListener { toggleFavorite(voice) }
             })
-            val isPinned = voice.name in pinnedNames()
+            val isPinned = voice.assetPath in pinnedPaths(allVoices())
             voiceCard.addView(PinIconView(this).apply {
                 pinned = isPinned
                 accent = accentColor()
                 outline = subColor()
                 isLongClickable = true
                 setOnLongClickListener { openVoiceDouyin(voice); true }
-                setOnClickListener { togglePinned(voice.name, this) }
+                setOnClickListener { togglePinned(voice, this) }
             }, LinearLayout.LayoutParams(dp(32), dp(32)).apply {
                 leftMargin = dp(4); rightMargin = dp(0)
             })
@@ -3751,6 +3773,11 @@ class MainActivity : ComponentActivity() {
             // only for fine-tuned voices). English / standalone
             // sounds stay on ZipVoice.
             val useGpt: Boolean = false,
+            // mua jobs only: level scale from the emotion in
+            // force where the kiss sits ([偷摸]/[低语] kiss
+            // quieter). The job emotion itself stays 平静 so
+            // the emotion DSP cannot muffle the pop.
+            val kissLevelScale: Float = 1f,
         ) : GenJob()
         object Pause : GenJob()
     }
@@ -4026,7 +4053,9 @@ class MainActivity : ComponentActivity() {
                     repeat(count) {
                         jobs.add(GenJob.Speech(
                             "mua", 1, isFirst = false, isLast = false,
-                            hasLaughter = false))
+                            hasLaughter = false,
+                            kissLevelScale =
+                                KissSound.levelScaleForEmotion(emotion)))
                     }
                     pos = m.range.last + 1
                 }
@@ -4452,6 +4481,13 @@ class MainActivity : ComponentActivity() {
                 } else 0.0
                 var englishNotice = false
                 var prevWasKiss = false
+                // Real mua resolved once per take (stored file,
+                // or detected across main + extra references
+                // for a pre-1.1.20 voice); spans recorded for
+                // the level post-pass after the loop.
+                var realKiss: FloatArray? = null
+                var kissResolved = false
+                val kissRanges = ArrayList<KissSound.KissRange>()
                 val all = ArrayList<Float>()
                 var sampleRate = 24000
                 var speechIndex = 0
@@ -4478,30 +4514,37 @@ class MainActivity : ComponentActivity() {
                             if (job.text == "mua") {
                                 // Prefer the voice's own recorded
                                 // mua (stored at extraction, or
-                                // found in the reference of a
-                                // voice extracted before 1.1.20);
-                                // synth only when there is none.
-                                val realKiss = try {
-                                    if (voice.kissPath.isNotEmpty()) {
-                                        readReferenceWav(voice.kissPath)
-                                    } else {
-                                        Interjections.extractKiss(
-                                            refRaw, 24000)
-                                    }
-                                } catch (e: Exception) { null }
-                                segmentSamples = if (realKiss != null &&
-                                    realKiss.isNotEmpty()) {
-                                    var ctxPeak = 0f
-                                    val from = maxOf(0, all.size - 48000)
-                                    for (i in from until all.size) {
-                                        val a = kotlin.math.abs(all[i])
-                                        if (a > ctxPeak) ctxPeak = a
-                                    }
-                                    KissSound.matchContext(
-                                        realKiss, ctxPeak)
-                                } else {
-                                    KissSound.synth(24000, 1)
+                                // found in the references of a
+                                // voice extracted before 1.1.20 —
+                                // main AND extra segments: the
+                                // mua sits at the clip tail,
+                                // usually outside the main
+                                // window); synth only when there
+                                // is none. Level is matched in a
+                                // post-pass (KissSound.levelKisses)
+                                // so a sentence-initial mua can
+                                // match the speech after it and
+                                // the synth gets matched too.
+                                if (!kissResolved) {
+                                    kissResolved = true
+                                    realKiss = try {
+                                        if (voice.kissPath.isNotEmpty()) {
+                                            readReferenceWav(
+                                                voice.kissPath)
+                                        } else {
+                                            Interjections.extractKissFrom(
+                                                listOf(refRaw) +
+                                                    extraRefs, 24000)
+                                        }
+                                    } catch (e: Exception) { null }
                                 }
+                                segmentSamples =
+                                    if (realKiss != null &&
+                                        realKiss!!.isNotEmpty()) {
+                                        realKiss!!.copyOf()
+                                    } else {
+                                        KissSound.synth(24000, 1)
+                                    }
                             }
                             if (segmentSamples == null &&
                                 job.useGpt && gptDir != null) {
@@ -4643,6 +4686,11 @@ class MainActivity : ComponentActivity() {
                                 job.emotion)
                             fadeSegmentEdges(segment, sampleRate)
                             for (s in segment) all.add(s)
+                            if (job.text == "mua") {
+                                kissRanges.add(KissSound.KissRange(
+                                    all.size - segment.size, all.size,
+                                    job.kissLevelScale))
+                            }
                         }
                     }
                 }
@@ -4650,11 +4698,16 @@ class MainActivity : ComponentActivity() {
                     gptNotice,
                     if (englishNotice) "英文段用快速模式生成。" else null,
                 ).joinToString("").ifEmpty { null }
+                // Kiss level post-pass: now the speech on both
+                // sides exists, so sentence-initial mua matches
+                // what follows and the synth fallback is matched
+                // like a real segment (偷摸/低语 scaled down).
+                val joined = FloatArray(all.size) { all[it] }
+                KissSound.levelKisses(joined, kissRanges, sampleRate)
                 // 音效混响 on the whole take (酒吧 randomises per run),
                 // then DC block + gentle top-end lowpass + peak ceiling
                 // + edge fades: the anti-电流音 final chain.
-                val samples = applyEffect(
-                    FloatArray(all.size) { all[it] }, sampleRate, effect)
+                val samples = applyEffect(joined, sampleRate, effect)
                 polishAudio(samples, sampleRate)
                 setStatus("配音生成好了，正在转成 MP3…")
                 // Unique file per generation: overwriting last.mp3 in
@@ -5915,7 +5968,8 @@ class MainActivity : ComponentActivity() {
                 val newIndex = allVoices().size
                 // New voice defaults to pinned (top of voice page
                 // and dubbing rows) and selected.
-                val pinned = pinnedNames().toMutableSet().apply { add(name) }
+                val pinned = pinnedPaths(allVoices()).toMutableSet()
+                    .apply { add(wav.absolutePath) }
                 prefs().edit()
                     .putString("custom_voices", arr.toString())
                     .putInt("selected_voice", newIndex)
@@ -6487,7 +6541,8 @@ class MainActivity : ComponentActivity() {
             put("pack_id", manifest.packId)
             put("base_pack", manifest.basePack)
         })
-        val pinned = pinnedNames().toMutableSet().apply { add(name) }
+        val pinned = pinnedPaths(allVoices()).toMutableSet()
+            .apply { add(refPath) }
         prefs().edit()
             .putString("custom_voices", kept.toString())
             .putStringSet("pinned_voices", pinned)
@@ -6636,8 +6691,14 @@ class MainActivity : ComponentActivity() {
                     put("voices", voicesArr)
                     put("favorites", org.json.JSONArray(
                         (p.getStringSet("favorite_voices", emptySet()) ?: emptySet()).toList()))
+                    // Pins are stored as paths now; export names
+                    // (paths mean nothing on another phone).
+                    // Restore writes names back and pinnedPaths
+                    // expands them.
                     put("pinned", org.json.JSONArray(
-                        (p.getStringSet("pinned_voices", emptySet()) ?: emptySet()).toList()))
+                        allVoices().filter {
+                            it.assetPath in pinnedPaths(allVoices())
+                        }.map { it.name }.distinct()))
                     put("speeds", speeds)
                     put("settings", JSONObject().apply {
                         put("theme_color", accentColor())
@@ -6792,18 +6853,44 @@ class MainActivity : ComponentActivity() {
                 val existing = try {
                     org.json.JSONArray(prefs().getString("custom_voices", "[]"))
                 } catch (e: Exception) { org.json.JSONArray() }
-                val existingKeys = mutableSetOf<String>()
+                val existingByKey = mutableMapOf<String, JSONObject>()
                 for (i in 0 until existing.length()) {
                     val o = existing.optJSONObject(i) ?: continue
-                    existingKeys.add(o.optString("name") + "\u0000" + o.optString("text"))
+                    existingByKey.putIfAbsent(
+                        o.optString("name") + "\u0000" +
+                            o.optString("text"), o)
                 }
                 var restored = 0
+                var kissRestored = 0
                 for (i in 0 until voicesArr.length()) {
                     val o = voicesArr.optJSONObject(i) ?: continue
                     val name = o.optString("name")
                     val text = o.optString("text")
                     if (name.isEmpty()) continue
-                    if ((name + "\u0000" + text) in existingKeys) continue
+                    val dup = existingByKey[name + "\u0000" + text]
+                    if (dup != null) {
+                        // Already on the phone: skip the voice,
+                        // but not its real mua — an existing
+                        // copy extracted before 1.1.20 has no
+                        // kiss, and skipping whole silently
+                        // dropped the backup's.
+                        val kissBytes =
+                            wanted[o.optString("kiss_file")]
+                        val curKiss = dup.optString("kiss_path")
+                        if (BackupRestore.shouldAttachKiss(
+                                curKiss,
+                                curKiss.isNotEmpty() &&
+                                    File(curKiss).exists(),
+                                kissBytes != null)) {
+                            val dest = File(dir,
+                                "custom-${System.currentTimeMillis()}" +
+                                    "-$i-kiss.wav")
+                            dest.writeBytes(kissBytes!!)
+                            dup.put("kiss_path", dest.absolutePath)
+                            kissRestored++
+                        }
+                        continue
+                    }
                     val bytes = wanted[o.optString("file")] ?: continue
                     var dest = File(dir, "custom-${System.currentTimeMillis()}-$i.wav")
                     var suffix = 1
@@ -6853,7 +6940,7 @@ class MainActivity : ComponentActivity() {
                         File(dir, "avatar-${System.currentTimeMillis()}-$i.jpg")
                             .apply { writeBytes(avatarBytes) }
                     } else null
-                    existing.put(JSONObject().apply {
+                    val restoredVoice = JSONObject().apply {
                         put("name", name)
                         put("path", if (ftReconnect) {
                             File(ftDirFile, "reference.wav").absolutePath
@@ -6891,8 +6978,10 @@ class MainActivity : ComponentActivity() {
                         if (kissDest != null) {
                             put("kiss_path", kissDest.absolutePath)
                         }
-                    })
-                    existingKeys.add(name + "\u0000" + text)
+                    }
+                    existing.put(restoredVoice)
+                    existingByKey[name + "\u0000" + text] =
+                        restoredVoice
                     restored++
                 }
                 val editor = prefs().edit()
@@ -6928,13 +7017,18 @@ class MainActivity : ComponentActivity() {
                     editor.putInt("quality_steps",
                         if (settings.optInt("quality_steps", 8) == 4) 4 else 8)
                     editor.putInt("effect_preset",
-                        settings.optInt("effect_preset", 0).coerceIn(0, 4))
+                        BackupRestore.clampEffectPreset(
+                            settings.optInt("effect_preset", 0),
+                            effectNames.size))
                     editor.putBoolean("auto_check_update",
                         settings.optBoolean("auto_check_update", true))
                 }
                 editor.apply()
                 runOnUiThread {
-                    toast("恢复完成：新增 $restored 个音色，设置已恢复")
+                    toast("恢复完成：新增 $restored 个音色" +
+                        (if (kissRestored > 0) {
+                            "，给 $kissRestored 个已有音色补上真实 mua"
+                        } else "") + "，设置已恢复")
                     recreate()
                 }
             } catch (e: Exception) {
@@ -7015,13 +7109,20 @@ class MainActivity : ComponentActivity() {
                     cleanReferenceCache.remove(voice.assetPath)
                     // Drop the favorite/pinned entries and saved speed too,
                     // unless another voice shares the name.
-                    if (allVoices().none { it.name == voice.name }) {
-                        val favs = favoriteNames().toMutableSet()
-                        val pinned = pinnedNames().toMutableSet()
+                    run {
+                        val pinned = pinnedPaths(allVoices())
+                            .toMutableSet()
                         val editor = prefs().edit()
-                        if (favs.remove(voice.name)) editor.putStringSet("favorite_voices", favs)
-                        if (pinned.remove(voice.name)) editor.putStringSet("pinned_voices", pinned)
-                        editor.remove("voice_speed_${voice.name}")
+                        if (pinned.remove(voice.assetPath)) {
+                            editor.putStringSet("pinned_voices", pinned)
+                        }
+                        if (allVoices().none { it.name == voice.name }) {
+                            val favs = favoriteNames().toMutableSet()
+                            if (favs.remove(voice.name)) {
+                                editor.putStringSet("favorite_voices", favs)
+                            }
+                            editor.remove("voice_speed_${voice.name}")
+                        }
                         editor.apply()
                     }
                     // Indices after the deleted voice shift down by one.

@@ -125,14 +125,51 @@ object KissSound {
     }
 
     /**
-     * Scale a stored real kiss segment so its pop peak sits
-     * just above the surrounding speech peak (real sample:
-     * pop is the loudest event in the clip). [contextPeak]
-     * <= 0 means no context yet: use a plain 0.85 peak.
-     * Repeat plays alternate a small level step so 么么哒
-     * is not two identical pastes.
+     * Kiss level scale for the emotion in force where the
+     * mua sits. Kiss jobs bypass the emotion DSP (a pitch
+     * shift + whisper lowpass would muffle the pop), so
+     * without this a [偷摸]/[低语] line got a full-volume
+     * kiss. Bit i = preset i (10 偷摸 / 11 低语, see
+     * MainActivity.emotionNames); stacked tags take the
+     * quietest. Scales sit above the speech gain table
+     * (0.26/0.45): a close-mic lip pop stays present in a
+     * whisper, just no longer louder than the line.
      */
-    fun matchContext(samples: FloatArray, contextPeak: Float): FloatArray {
+    fun levelScaleForEmotion(mask: Int): Float = when {
+        mask and (1 shl 10) != 0 -> 0.40f
+        mask and (1 shl 11) != 0 -> 0.55f
+        else -> 1f
+    }
+
+    /**
+     * Pop-peak target for a kiss next to speech peaking at
+     * [contextPeak]: just above the speech (real sample:
+     * pop is the loudest event in the clip), floored so a
+     * quiet voice still gets an audible kiss and capped
+     * below clipping. Floor and cap scale with [levelScale]
+     * so a whispered line is not floored back up to 0.45,
+     * and a whispered kiss between loud lines is capped
+     * down. No speech context (standalone mua): plain 0.85,
+     * scaled the same way. levelScale 1 keeps the exact
+     * pre-1.1.21 targets for ordinary mid-sentence mua.
+     */
+    fun kissTargetPeak(contextPeak: Float, levelScale: Float): Float {
+        val s = levelScale.coerceIn(0.1f, 1f)
+        return if (contextPeak > 0.05f) {
+            (contextPeak * 1.05f).coerceIn(0.45f * s, 0.92f * s)
+        } else 0.85f * s
+    }
+
+    /**
+     * Scale a kiss segment (stored real or synthesised —
+     * both must land at the same level) to
+     * [kissTargetPeak]. Repeat plays alternate a small
+     * level step so 么么哒 is not two identical pastes.
+     */
+    fun matchContext(
+        samples: FloatArray, contextPeak: Float,
+        levelScale: Float = 1f,
+    ): FloatArray {
         var peak = 0f
         for (v in samples) {
             if (v.isFinite() && kotlin.math.abs(v) > peak) {
@@ -140,13 +177,56 @@ object KissSound {
             }
         }
         if (peak <= 0f) return samples
-        val target = if (contextPeak > 0.05f) {
-            (contextPeak * 1.05f).coerceIn(0.45f, 0.92f)
-        } else 0.85f
+        val target = kissTargetPeak(contextPeak, levelScale)
         val step = if (variant++ % 2 == 0) 1.0f else 0.96f
         val scale = target * step / peak
         return FloatArray(samples.size) {
             (samples[it] * scale).coerceIn(-0.95f, 0.95f)
+        }
+    }
+
+    /** A kiss segment's span in the joined take. */
+    data class KissRange(
+        val start: Int, val end: Int, val levelScale: Float,
+    )
+
+    /**
+     * Level every kiss in the joined take in place, after
+     * all speech exists. Doing it as a post-pass is what
+     * lets a sentence-initial mua match the speech after it
+     * (not yet generated when the kiss segment was made)
+     * and puts the synthesised fallback through the same
+     * matching as a real segment. Context is the speech
+     * peak within 2s either side, other kisses excluded;
+     * repeats alternate the small level step.
+     */
+    fun levelKisses(
+        all: FloatArray, ranges: List<KissRange>, sampleRate: Int,
+    ) {
+        val window = sampleRate * 2
+        ranges.forEachIndexed { index, range ->
+            var peak = 0f
+            for (i in range.start until range.end) {
+                val a = kotlin.math.abs(all[i])
+                if (a > peak) peak = a
+            }
+            if (peak <= 0f) return@forEachIndexed
+            var ctxPeak = 0f
+            val from = maxOf(0, range.start - window)
+            val to = minOf(all.size, range.end + window)
+            for (i in from until to) {
+                if (ranges.any { i in it.start until it.end }) {
+                    continue
+                }
+                val a = kotlin.math.abs(all[i])
+                if (a > ctxPeak) ctxPeak = a
+            }
+            val step = if (index % 2 == 0) 1f else 0.96f
+            val scale = kissTargetPeak(ctxPeak, range.levelScale) *
+                step / peak
+            for (i in range.start until range.end) {
+                all[i] = (all[i] * scale).coerceIn(-0.95f, 0.95f)
+            }
         }
     }
 }

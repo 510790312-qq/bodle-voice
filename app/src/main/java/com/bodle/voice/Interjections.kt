@@ -104,9 +104,55 @@ object Interjections {
      * (generation re-matches level to context). Returns
      * null when no kiss is detected. Picks the loudest hit.
      */
-    fun extractKiss(x: FloatArray, sampleRate: Int): FloatArray? {
+    fun extractKiss(x: FloatArray, sampleRate: Int): FloatArray? =
+        extractKissScored(x, sampleRate)?.first
+
+    /**
+     * Same extraction across every stored reference segment
+     * (main + extras). A voice extracted before 1.1.20 has no
+     * stored kiss file, and its mua usually sits at the tail
+     * of the clip — outside the main reference window, in an
+     * extra segment — so checking only the main reference
+     * silently fell back to the synth. Picks the most
+     * credible hit across segments (see score in
+     * [extractKissScored]).
+     */
+    fun extractKissFrom(
+        refs: List<FloatArray>, sampleRate: Int,
+    ): FloatArray? {
+        var best: FloatArray? = null
+        var bestScore = 0f
+        for (ref in refs) {
+            val (seg, score) = extractKissScored(ref, sampleRate)
+                ?: continue
+            if (score > bestScore) {
+                bestScore = score
+                best = seg
+            }
+        }
+        return best
+    }
+
+    /**
+     * Segment plus a credibility score for cross-segment
+     * comparison: pop peak squared over clip peak. A real
+     * mua pop is both loud in absolute terms and the loudest
+     * event of its clip (peak/clipPeak near 1); a quiet click
+     * in a near-silent extra segment scores low on the first
+     * factor, a burst buried under loud speech on the second.
+     * Within one clip the score is monotonic in pop peak, so
+     * single-clip behaviour (loudest hit wins) is unchanged.
+     */
+    private fun extractKissScored(
+        x: FloatArray, sampleRate: Int,
+    ): Pair<FloatArray, Float>? {
         val hits = detectKiss(x, sampleRate)
         if (hits.isEmpty()) return null
+        var clipPeak = 0f
+        for (v in x) {
+            if (v.isFinite() && abs(v) > clipPeak) clipPeak = abs(v)
+        }
+        if (clipPeak <= 0f) return null
         var best: FloatArray? = null
         var bestPeak = 0f
         for (hit in hits) {
@@ -139,7 +185,8 @@ object Interjections {
             }
             best = seg
         }
-        return best
+        val seg = best ?: return null
+        return seg to bestPeak * bestPeak / clipPeak
     }
 
     /**
